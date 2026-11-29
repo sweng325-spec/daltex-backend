@@ -38,4 +38,8 @@ urlpatterns = [
     views.subdepartments_by_structure, 
     name='subdepartments-by-structure'
 ),
+
+path('sub-departments/<int:pk>/', views.subdepartment_detail, name='subdepartment_detail'),
+
+
 ]

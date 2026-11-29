@@ -9,5 +9,6 @@ urlpatterns = [
     path('stock/adjust/<int:pk>/', views.adjust_accessory_stock, name='adjust-accessory-stock'),
     
     path('history/', views.inventory_history_list, name='inventory-history-list'),
+    path('in-stock-by-category/', views.get_in_stock_assets_by_category, name='in_stock_by_category'),
     
 ]

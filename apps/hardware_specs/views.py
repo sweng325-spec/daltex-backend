@@ -192,6 +192,9 @@ def hardware_asset_list(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def maintenance_assets_by_category(request):
+    """
+    Returns all assets under maintenance OR repaired and ready to receive by category.
+    """
     if not request.user.has_perm('hardware_specs.view_baseasset'):
         return Response(
             {"error": "You do not have permission to view maintenance assets."}, 
@@ -206,7 +209,10 @@ def maintenance_assets_by_category(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    queryset = BaseAsset.objects.filter(status='maintenance').select_related(
+    # 🔹 Filter for both 'maintenance' and 'Repaired and ready to recieve' statuses
+    queryset = BaseAsset.objects.filter(
+        status__in=['maintenance', 'Repaired and ready to recieve']
+    ).select_related(
         'category', 'computerasset', 'printerasset', 'tabletasset', 'monitorasset'
     ).prefetch_related(
         'custody_history__employee__branch_structure__branch',
@@ -271,10 +277,15 @@ def hardware_asset_detail(request, pk):
                 status=status.HTTP_403_FORBIDDEN
             )
 
-        serializer = BaseAssetSerializer(asset, data=request.data)
+        # Use ComputerSerializer if the asset is a ComputerAsset so specs & accessories_others update too
+        if hasattr(asset, 'computerasset'):
+            serializer = ComputerSerializer(asset.computerasset, data=request.data, partial=True)
+        else:
+            serializer = BaseAssetSerializer(asset, data=request.data, partial=True)
+
         if serializer.is_valid():
             serializer.save()
-            return Response(serializer.data, status=status.HTTP_200_OK)
+            return Response(BaseAssetFlatSerializer(asset).data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
@@ -286,7 +297,6 @@ def hardware_asset_detail(request, pk):
 
         asset.delete()
         return Response({'message': 'Asset deleted successfully'}, status=status.HTTP_204_NO_CONTENT)
-
 # =====================================================================
 # 2. عمليات الطابعات (Printers CRUD)
 # =====================================================================
@@ -381,7 +391,7 @@ from .serializers import ComputerSerializer
 @permission_classes([IsAuthenticated])
 def computer_list(request):
     """
-    List, search, and create ComputerAssets.
+    List, search, and create ComputerAssets including GPU specs.
     """
     # ------------------------------------------------------------------
     # POST: Create a new ComputerAsset
@@ -438,7 +448,8 @@ def computer_list(request):
             Q(serial_number__icontains=search_query) |
             Q(processor__icontains=search_query) |
             Q(memory_ram__icontains=search_query) |
-            Q(hard_disk__icontains=search_query)
+            Q(hard_disk__icontains=search_query) |
+            Q(gpu__icontains=search_query)  # 🌟 Added GPU search support
         )
         if search_query.isdigit():
             search_conditions |= Q(asset_code=int(search_query))
@@ -447,10 +458,8 @@ def computer_list(request):
 
         queryset = queryset.filter(search_conditions)
 
-    # Updated ordering from '-id' to '-asset_code'
     queryset = queryset.order_by('-asset_code')
 
-    # Bypass pagination when searching or when page_size=0 is passed
     if search_query or page_size == '0':
         serializer = ComputerSerializer(queryset, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -460,6 +469,7 @@ def computer_list(request):
     serializer = ComputerSerializer(paginated_queryset, many=True)
 
     return paginator.get_paginated_response(serializer.data)
+
 
 
 @api_view(['GET', 'PUT', 'PATCH', 'DELETE'])

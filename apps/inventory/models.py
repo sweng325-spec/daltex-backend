@@ -103,25 +103,29 @@ class InventoryTransactionLog(models.Model):
     action_type = models.CharField(max_length=20, choices=ACTION_CHOICES)
     item_type = models.CharField(max_length=20, choices=ITEM_TYPE_CHOICES)
     
-    # Flexible linkages (null since a log can be for either an accessory or hardware asset)
+    # Flexible linkages (ON_DELETE SET_NULL retains log when item is deleted)
     inventory_item = models.ForeignKey(InventoryItem, on_delete=models.SET_NULL, null=True, blank=True, related_name="logs")
     hardware_asset = models.ForeignKey(BaseAsset, on_delete=models.SET_NULL, null=True, blank=True, related_name="inventory_logs")
     
+    # 🌟 Snapshot fields to preserve names even after deletion
+    item_name_snapshot = models.CharField(max_length=255, blank=True, null=True, verbose_name="Item Name Snapshot")
+    category_name_snapshot = models.CharField(max_length=255, blank=True, null=True, verbose_name="Category Name Snapshot")
+
     # For quantities
     quantity_changed = models.IntegerField(default=0, verbose_name="Quantity Delta (+/-)")
     new_total_quantity = models.PositiveIntegerField(default=0, verbose_name="Resulting Stock Balance")
     
     notes = models.TextField(blank=True, null=True, verbose_name="Reason / Transaction Details")
     created_at = models.DateTimeField(auto_now_add=True)
-    consumer = models.CharField(blank=True, null=True,)
-    branch = models.CharField(blank=True, null=True,)
-    sector = models.CharField(blank=True, null=True,)
-    department = models.CharField(blank=True, null=True,)
+    consumer = models.CharField(max_length=255, blank=True, null=True)
+    branch = models.CharField(max_length=255, blank=True, null=True)
+    sector = models.CharField(max_length=255, blank=True, null=True)
+    department = models.CharField(max_length=255, blank=True, null=True)
 
     class Meta:
         db_table = "inventory_transaction_logs"
         ordering = ['-created_at']
 
     def __str__(self):
-        item_name = self.inventory_item.item_name if self.inventory_item else self.hardware_asset.serial_number
+        item_name = self.item_name_snapshot or (self.inventory_item.item_name if self.inventory_item else "Deleted Item")
         return f"{self.action_type} by {self.user} on {item_name}"

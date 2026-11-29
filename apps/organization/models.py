@@ -46,7 +46,7 @@ class Department(models.Model):
         db_table = 'departments'
 
     def __str__(self):
-        return f"{self.name} ({self.sector.sector_name})"
+        return f"{self.name} "
 
 
 
@@ -67,8 +67,8 @@ class BranchStructure(models.Model):
         verbose_name = "Branch Structure"
         verbose_name_plural = "Branch Structures"
 
-    def __str__(self):
-        return f"{self.branch.name_en} -> {self.sector.sector_name} -> {self.name}"
+    # def __str__(self):
+    #     return f"{self.branch.name_en} -> {self.sector.sector_name} -> {self.name}"
     
     
 class SubDepartment(models.Model):

@@ -335,7 +335,6 @@ def department_list(request, branch_id, sector_id):
         return Response(serializer.data, status=status.HTTP_200_OK)
     
     elif request.method == 'POST':
-        # 🔒 Authorization Check: إضافة إدارة وربطها بالهيكل
         if not request.user.has_perm('organization.add_department'):
             return Response(
                 {"error": "You do not have permission to add a department."}, 
@@ -352,12 +351,13 @@ def department_list(request, branch_id, sector_id):
             return Response({"name": ["This field is required."]}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            # Wrap in an atomic block so both creation and linking succeed together
             with transaction.atomic():
-                # 1. Fetch existing department catalog item or create it if missing
-                department, created = Department.objects.get_or_create(name=department_name)
+                # 1. Fetch case-insensitively or create new department
+                department = Department.objects.filter(name__iexact=department_name).first()
+                if not department:
+                    department = Department.objects.create(name=department_name)
                 
-                # 2. Check or create the relationship link in BranchStructure
+                # 2. Link department inside BranchStructure
                 structure, link_created = BranchStructure.objects.get_or_create(
                     branch_id=branch_id,
                     sector_id=sector_id,
@@ -370,7 +370,6 @@ def department_list(request, branch_id, sector_id):
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-            # Return serialized data for frontend UI rendering
             full_data_serializer = DepartmentReadSerializer(department)
             return Response(full_data_serializer.data, status=status.HTTP_201_CREATED)
 
@@ -379,7 +378,6 @@ def department_list(request, branch_id, sector_id):
                 {"error": f"Failed to process department assignment: {str(e)}"}, 
                 status=status.HTTP_400_BAD_REQUEST
             )
-
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
@@ -572,20 +570,13 @@ def branch_structure_detail(request, pk):
 # 📂 SUB-DEPARTMENTS CRUD
 # ==========================================
 
-@api_view(['GET'])
+@api_view(['GET', 'POST', 'DELETE'])
 @permission_classes([IsAuthenticated])
-def subdepartments_by_structure(request, branch_id, sector_id, department_id):
+def subdepartments_by_structure(request, branch_id, sector_id, department_id, pk=None):
     """
-    جلب كافة الأقسام الفرعية التابعة لتركيبة معينة من الفرع، والقطاع، والإدارة.
+    Handle GET (list), POST (create), and DELETE for sub-departments under a specific structure.
     """
-    # 🔒 Authorization Check
-    if not request.user.has_perm('organization.view_subdepartment'):
-        return Response(
-            {"error": "You do not have permission to view sub-departments."}, 
-            status=status.HTTP_403_FORBIDDEN
-        )
-
-    # 1. البحث عن سجّل الربط الهيكلي المقابل للفرع، القطاع، والإدارة
+    # 1. Fetch the matching BranchStructure
     try:
         structure = BranchStructure.objects.get(
             branch_id=branch_id,
@@ -598,10 +589,150 @@ def subdepartments_by_structure(request, branch_id, sector_id, department_id):
             status=status.HTTP_404_NOT_FOUND
         )
 
-    # 2. جلب كافة الأقسام الفرعية التابعة لهذا الهيكل تحديداً
-    subdepartments = SubDepartment.objects.filter(
-        branch_structure=structure
-    ).order_by('id')
+    # 🔹 GET: Retrieve sub-departments
+    if request.method == 'GET':
+        if not request.user.has_perm('organization.view_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to view sub-departments."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
 
-    serializer = SubDepartmentSerializer(subdepartments, many=True)
-    return Response(serializer.data, status=status.HTTP_200_OK)
+        subdepartments = SubDepartment.objects.filter(
+            branch_structure=structure
+        ).order_by('id')
+
+        serializer = SubDepartmentSerializer(subdepartments, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    # 🔹 POST: Add new sub-department
+    elif request.method == 'POST':
+        if not request.user.has_perm('organization.add_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to add sub-departments."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        sub_name = request.data.get('name', '').strip()
+        sub_name_en = request.data.get('name_en', '').strip() or None
+
+        if not sub_name:
+            return Response({"name": ["This field is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Prevent duplicates under the same structure
+        if SubDepartment.objects.filter(branch_structure=structure, name__iexact=sub_name).exists():
+            return Response(
+                {"error": f"Sub-department '{sub_name}' already exists under this department."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            subdepartment = SubDepartment.objects.create(
+                branch_structure=structure,
+                name=sub_name,
+                name_en=sub_name_en
+            )
+
+            serializer = SubDepartmentSerializer(subdepartment)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        except Exception as e:
+            return Response(
+                {"error": f"Failed to create sub-department: {str(e)}"}, 
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # 🔹 DELETE: Remove sub-department
+    elif request.method == 'DELETE':
+        if not request.user.has_perm('organization.delete_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to delete this sub-department."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        if not pk:
+            return Response(
+                {"error": "Sub-department ID (pk) is required for deletion."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            subdepartment = SubDepartment.objects.get(pk=pk, branch_structure=structure)
+            subdepartment.delete()
+            return Response({'message': 'Sub-department deleted successfully'}, status=status.HTTP_200_OK)
+        except SubDepartment.DoesNotExist:
+            return Response(
+                {"error": "Sub-department not found under this branch structure."}, 
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+@api_view(['GET', 'PUT', 'PATCH', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def subdepartment_detail(request, pk):
+    """
+    Handles detail operations for SubDepartment:
+    - PUT / PATCH: /api/org/sub-departments/<id>/
+    - DELETE: /api/org/sub-departments/<id>/?branch_id=X&sector_id=Y&department_id=Z
+    """
+    # 📥 Extract query parameters if present (for DELETE/validation)
+    branch_id = request.query_params.get('branch_id')
+    sector_id = request.query_params.get('sector_id')
+    department_id = request.query_params.get('department_id')
+
+    # 🔍 Locate the sub-department (with structure validation if params provided)
+    try:
+        if branch_id and sector_id and department_id:
+            subdepartment = SubDepartment.objects.get(
+                pk=pk,
+                branch_structure__branch_id=branch_id,
+                branch_structure__sector_id=sector_id,
+                branch_structure__department_id=department_id
+            )
+        else:
+            subdepartment = SubDepartment.objects.get(pk=pk)
+    except SubDepartment.DoesNotExist:
+        return Response(
+            {"error": "Sub-department not found for the given criteria."}, 
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    # 🔹 GET
+    if request.method == 'GET':
+        if not request.user.has_perm('organization.view_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to view sub-department details."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
+        serializer = SubDepartmentSerializer(subdepartment)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    # 🔹 PUT / PATCH (Matches update_subdept endpoint)
+    elif request.method in ['PUT', 'PATCH']:
+        if not request.user.has_perm('organization.change_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to update this sub-department."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
+        
+        serializer = SubDepartmentSerializer(
+            subdepartment, 
+            data=request.data, 
+            partial=(request.method == 'PATCH')
+        )
+        if serializer.is_valid():
+            serializer.save()
+            return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    # 🔹 DELETE (Matches delete_subdept endpoint)
+    elif request.method == 'DELETE':
+        if not request.user.has_perm('organization.delete_subdepartment'):
+            return Response(
+                {"error": "You do not have permission to delete this sub-department."}, 
+                status=status.HTTP_403_FORBIDDEN
+            )
+            
+        subdepartment.delete()
+        return Response(
+            {"message": "Sub-department deleted successfully."}, 
+            status=status.HTTP_200_OK
+        )

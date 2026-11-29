@@ -65,6 +65,8 @@ class ConsumerCustody(models.Model):
         ('return', 'إرجاع للمخزن'),
         ('destructed', 'تكهين / إتلاف'),
         ('maintenance', 'صيانة'),
+        ('received', 'تم الاستلام'),
+        ('Repaired and ready to recieve', 'جاهز للإستلام'),
         ('upgrade', 'ترقية / تحديث'),
         ('layoff', 'إيقاف مؤقت / إنهاء الخدمة'),
         ('retired', 'تقاعد العهدة'),
@@ -91,12 +93,12 @@ class ConsumerCustody(models.Model):
     )
     
     # 1. Updated max_length to 15 to safely fit 'maintenance' and 'destructed'
-    action_type = models.CharField(max_length=15, choices=ACTION_CHOICES)
+    action_type = models.CharField(max_length=30, choices=ACTION_CHOICES)
     
     # 2. Added the reason field
     reason = models.TextField(blank=True, null=True, verbose_name="السبب / Reason")
     
-    assignment_date = models.DateField(verbose_name="Assignment Date")
+    assignment_date = models.DateField(blank=True, null=True, verbose_name="Assignment Date")
     return_date = models.DateField(blank=True, null=True, verbose_name="Return Date")
     notes = models.TextField(blank=True, null=True)
     

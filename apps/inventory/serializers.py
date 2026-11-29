@@ -20,11 +20,15 @@ class InventoryTransactionLogSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def get_item_name(self, obj):
-        # 1. Handle Accessories & Spare Parts
+        # 1. Fallback to snapshot if item is deleted or if snapshot exists
+        if obj.item_name_snapshot:
+            return obj.item_name_snapshot
+
+        # 2. Handle Accessories & Spare Parts
         if obj.item_type in ['accessory', 'spare_part'] and obj.inventory_item:
             return getattr(obj.inventory_item, 'item_name', str(obj.inventory_item))
             
-        # 2. Handle Hardware / Asset logs
+        # 3. Handle Hardware / Asset logs
         elif obj.item_type in ['asset', 'hardware']:
             if obj.hardware_asset:
                 brand = getattr(obj.hardware_asset, 'brand', '') or ''
@@ -41,15 +45,15 @@ class InventoryTransactionLogSerializer(serializers.ModelSerializer):
         return "Unknown Item"
 
     def get_category_name(self, obj):
-        """
-        Retrieves category name (e.g., Computer, Printer, Keyboard, Mouse) 
-        from related InventoryItem or BaseAsset category.
-        """
-        # Accessory / Consumable Category
+        # 1. Fallback to snapshot if category snapshot exists
+        if obj.category_name_snapshot:
+            return obj.category_name_snapshot
+
+        # 2. Accessory / Consumable Category
         if obj.inventory_item and hasattr(obj.inventory_item, 'category') and obj.inventory_item.category:
             return getattr(obj.inventory_item.category, 'name_en', str(obj.inventory_item.category))
 
-        # Hardware Asset Category
+        # 3. Hardware Asset Category
         if obj.hardware_asset and hasattr(obj.hardware_asset, 'category') and obj.hardware_asset.category:
             return getattr(obj.hardware_asset.category, 'name_en', str(obj.hardware_asset.category))
 

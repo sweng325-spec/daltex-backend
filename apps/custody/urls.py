@@ -8,7 +8,7 @@ urlpatterns = [
     path('employees/<str:employee_code>/', views.get_employee_by_code, name='get-employee-by-code'),
     path('employees/delete/<str:employee_code>/', views.delete_employee, name='delete-employee'),
     path('employees/update/<str:employee_code>/', views.update_employee, name='update-employee'),
-    
+    path('employees/<str:employee_code>/change-structure/', views.change_employee_structure, name='change-employee-structure'),
     # Asset Custody Operational Flow
     path('assign/', views.assign_asset_custody, name='assign-asset-custody'),
     path('assign/structure/', views.assign_asset_to_structure, name='assign_asset_to_structure'),
@@ -42,5 +42,12 @@ urlpatterns = [
 
    path('import-excel/', views.import_computers_from_excel, name='import-excel'),
    path('import-printers-excel/', views.import_printers_from_excel, name='import-printers-excel'),
+
+   path('complete-repair/', views.complete_repair, name='complete_repair'),
+   path(
+        '<str:asset_code>/maintenance-status/', 
+        views.update_asset_maintenance_status, 
+        name='update_asset_maintenance_status'
+    ),
 
 ]

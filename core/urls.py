@@ -1,4 +1,5 @@
 from django.contrib import admin
+from .admin_site import custom_admin_site
 from django.urls import path, include
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
@@ -8,10 +9,10 @@ from .views import CustomTokenObtainPairView  # 👈 Import your new custom view
 from .import views
 from .views import get_user_permissions
 
-
+admin.site.has_permission = lambda request: request.user.is_active and request.user.is_superuser
 urlpatterns = [
     
-    path('admin/', admin.site.urls),
+     path('admin/', admin.site.urls),
     
    
 

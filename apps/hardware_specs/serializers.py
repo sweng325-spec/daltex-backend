@@ -20,6 +20,7 @@ class ComputerSerializer(serializers.ModelSerializer):
             'processor',
             'memory_ram',
             'hard_disk',
+            'gpu',
             
             # Peripherals Saved in asset_computers
             'monitor_brand',
@@ -34,6 +35,7 @@ class ComputerSerializer(serializers.ModelSerializer):
             'mouse_serial',
             'bag_brand',
             'bag_model_or_description',
+            'accessories_others',
         ]
 class PrinterSerializer(serializers.ModelSerializer):
     class Meta:

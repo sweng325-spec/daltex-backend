@@ -54,6 +54,7 @@ class BaseAsset(models.Model):
         ("in_stock", "In Inventory / Stock (بالمخزن وغير معين لمستهلك)"),
         ("assigned", "Assigned to Consumer (صُرف كعهدة لموظف أو موقع)"),
         ("maintenance", "In Maintenance (في الصيانة)"),
+        ("Repaired and ready to recieve", "Repaired (جاهز للإستلام)"),
         ("scrapped", "Scrapped / Disposed (مكهن)"),
     ]
     asset_code = models.CharField(
@@ -65,7 +66,7 @@ class BaseAsset(models.Model):
         AssetCategory, on_delete=models.PROTECT, related_name="assets"
     )
     status = models.CharField(
-        max_length=20, choices=STATUS_CHOICES, default="in_stock"
+        max_length=40, choices=STATUS_CHOICES, default="in_stock"
     )
 
     
@@ -102,6 +103,7 @@ class ComputerAsset(BaseAsset):
     processor = models.CharField(max_length=150, blank=True, null=True)
     memory_ram = models.CharField(max_length=50, blank=True, null=True)
     hard_disk = models.CharField(max_length=100, blank=True, null=True)
+    gpu = models.CharField(max_length=100, blank=True, null=True)
 
     monitor_brand = models.CharField(max_length=100, blank=True, null=True, verbose_name="Attached Monitor Brand")
     monitor_model = models.CharField(max_length=150, blank=True, null=True, verbose_name="Attached Monitor Model/PN")
@@ -118,7 +120,7 @@ class ComputerAsset(BaseAsset):
 
     bag_brand = models.CharField(max_length=100, blank=True, null=True, verbose_name="Bag Brand")
     bag_model_or_description = models.CharField(max_length=255, blank=True, null=True, verbose_name="Bag Model / Description")
-
+    accessories_others = models.CharField(max_length=255, blank=True, null=True, verbose_name="others")
     class Meta:
         db_table = "asset_computers"
 

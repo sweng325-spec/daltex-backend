@@ -1,6 +1,6 @@
 from django.db import transaction
 from django.utils import timezone
-from django.db.models import Q
+from django.db.models import Q, OuterRef, Subquery
 from django.core.exceptions import ObjectDoesNotExist
 from django.db.models.functions import Cast
 from django.db.models import IntegerField
@@ -8,7 +8,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
-
+from django.utils import timezone
 from apps.inventory.models import InventoryTransactionLog
 from apps.organization.models import BranchStructure
 from apps.hardware_specs.models import BaseAsset,PrinterAsset
@@ -80,6 +80,10 @@ class EmployeePagination(PageNumberPagination):
     page_size_query_param = 'page_size'
     max_page_size = 100
 
+from django.db.models import Case, IntegerField, Q, Value, When
+from django.db.models.functions import Cast
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def unique_employee_list(request):
@@ -106,7 +110,7 @@ def unique_employee_list(request):
         branch_id = request.query_params.get('branch_id') or request.query_params.get('branch')
         sector_id = request.query_params.get('sector_id') or request.query_params.get('sector')
         dept_id = request.query_params.get('department_id') or request.query_params.get('department')
-        status_filter = request.query_params.get('status')    
+        status_filter = request.query_params.get('status')
 
         if branch_id and branch_id.strip():
             queryset = queryset.filter(branch_structure__branch_id=branch_id.strip())
@@ -119,8 +123,6 @@ def unique_employee_list(request):
             status_list = [s.strip() for s in status_filter.split(',')]
             queryset = queryset.filter(status__in=status_list)
 
-
-
         # 4. Search Filter (Code, Name, Email)
         search_query = request.query_params.get('search')
         if search_query and search_query.strip():
@@ -132,7 +134,14 @@ def unique_employee_list(request):
                 Q(email__icontains=term)
             )
 
-        queryset = queryset.order_by('employee_code')
+        # Numeric ordering by employee_code (1, 2, 3 ... 9999) with safe fallback for non-numeric values
+        queryset = queryset.annotate(
+            emp_code_num=Case(
+                When(employee_code__regex=r'^\d+$', then=Cast('employee_code', IntegerField())),
+                default=Value(999999999),
+                output_field=IntegerField(),
+            )
+        ).order_by('emp_code_num', 'employee_code')
 
         # 5. Export All Resolution (Unpaginated)
         export_all = request.query_params.get('all', 'false').lower() == 'true'
@@ -143,12 +152,13 @@ def unique_employee_list(request):
         # 6. Paginated Response
         paginator = EmployeePagination()
         page = paginator.paginate_queryset(queryset, request)
-        
+
         data = [build_employee_dict(emp) for emp in page]
         return paginator.get_paginated_response(data)
 
     except Exception as e:
         return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 
 def build_employee_dict(emp):
     struct = emp.branch_structure
@@ -165,6 +175,78 @@ def build_employee_dict(emp):
         "last_known_department": getattr(struct.department, 'name', None) if struct and struct.department else None,
         "last_known_department_id": struct.department_id if struct else None,
     }
+
+@api_view(['PATCH', 'POST'])
+@permission_classes([IsAuthenticated])
+def change_employee_structure(request, employee_code):
+    """
+    Dedicated API view to change an employee's Branch, Sector, and Department.
+    Accepts either `structure_id` OR (`branch_id`, `sector_id`, `department_id`).
+    """
+    if not request.user.has_perm('custody.change_employee'):
+        return Response(
+            {"error": "You do not have permission to change employee structure."},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    try:
+        employee = Employee.objects.select_related('branch_structure').get(employee_code=employee_code)
+
+        structure_id = request.data.get('structure_id') or request.data.get('structureId')
+        branch_id = request.data.get('branch_id') or request.data.get('branchId')
+        sector_id = request.data.get('sector_id') or request.data.get('sectorId')
+        department_id = request.data.get('department_id') or request.data.get('departmentId')
+
+        if structure_id:
+            target_structure = BranchStructure.objects.filter(id=structure_id).first()
+            if not target_structure:
+                return Response(
+                    {"error": f"BranchStructure with ID '{structure_id}' does not exist."},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+        else:
+            if not branch_id or not department_id:
+                return Response(
+                    {"error": "Both 'branch_id' and 'department_id' are required."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            lookup = {
+                'branch_id': branch_id,
+                'department_id': department_id,
+            }
+            if sector_id:
+                lookup['sector_id'] = sector_id
+
+            target_structure = BranchStructure.objects.filter(**lookup).first()
+            if not target_structure:
+                # Create the structure combination if valid IDs exist
+                target_structure, _ = BranchStructure.objects.get_or_create(**lookup)
+
+        employee.branch_structure = target_structure
+        employee.save(update_fields=['branch_structure', 'updated_at'])
+
+        struct = employee.branch_structure
+        return Response({
+            "message": "Employee branch, sector, and department updated successfully.",
+            "employee_code": employee.employee_code,
+            "structure_id": struct.id,
+            "branch_id": struct.branch_id,
+            "branch_name": getattr(struct.branch, 'name_en', None) or getattr(struct.branch, 'name_ar', None),
+            "sector_id": struct.sector_id,
+            "sector_name": getattr(struct.sector, 'sector_name', None) or getattr(struct.sector, 'name_en', None),
+            "department_id": struct.department_id,
+            "department_name": getattr(struct.department, 'name', None) or getattr(struct.department, 'name_en', None),
+        }, status=status.HTTP_200_OK)
+
+    except Employee.DoesNotExist:
+        return Response(
+            {"error": f"Employee with code '{employee_code}' not found."},
+            status=status.HTTP_404_NOT_FOUND
+        )
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_employee_by_code(request, employee_code):
@@ -543,11 +625,12 @@ def assign_asset_to_structure(request):
 def replace_consumer_asset(request):
     """
     API view to process hardware asset movements.
-    - If action_type is 'issue' or 'upgrade': Requires a new serial to perform an immediate hardware swap.
-    - If action_type is 'layoff' or 'retired': Does NOT require a new serial, accepts asset return, 
-      and sets the old asset status directly to 'in_stock'.
+    - Does NOT modify existing historical custody rows (no return_date/notes updates).
+    - Creates a NEW ConsumerCustody entry for tracking every movement.
+    - Explicitly sets action_type='maintenance' on the log when repairing.
+    - Updates BaseAsset status (maintenance/in_stock/assigned).
     """
-    # 🔒 Authorization Check
+    # Authorization Check
     if not request.user.has_perm('custody.change_consumercustody'):
         return Response(
             {"error": "You do not have permission to replace or swap custody assets."}, 
@@ -566,31 +649,21 @@ def replace_consumer_asset(request):
     if not old_serial:
         return Response({"error": "The old_serial_number is mandatory."}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Determine if this is an offboarding action (layoff or retired)
-    is_offboarding = requested_action in ['layoff', 'retired']
-    
-    # If it is NOT an offboarding action, a new replacement asset is mandatory
-    if not new_serial and not is_offboarding:
-        return Response(
-            {"error": f"A new_serial_number is required for '{requested_action}' transactions."}, 
-            status=status.HTTP_400_BAD_REQUEST
-        )
-
     try:
         with transaction.atomic():
             # Fetch the old asset
             old_asset = BaseAsset.objects.get(serial_number=old_serial)
             
-            # Fetch the new replacement asset ONLY if it is passed in the payload
+            # Fetch the new replacement asset ONLY if passed in payload
             new_asset = None
             if new_serial:
                 new_asset = BaseAsset.objects.get(serial_number=new_serial)
                 if new_asset.status != 'in_stock':
                     return Response({"error": f"Target replacement asset {new_serial} is not in stock"}, status=status.HTTP_400_BAD_REQUEST)
 
-            # Search for the open historical trace (either 'issue' or 'upgrade')
+            # Search for the open historical trace (issue, upgrade, or maintenance)
             active_custody = old_asset.custody_history.filter(
-                action_type__in=['issue', 'upgrade'], 
+                action_type__in=['issue', 'upgrade', 'maintenance'], 
                 return_date__isnull=True
             ).first()
             
@@ -599,46 +672,57 @@ def replace_consumer_asset(request):
 
             current_date = timezone.now().date()
 
-            # 2. Close out the existing historical custody log
-            active_custody.return_date = current_date
-            swap_msg = f"Swapped with asset S/N: {new_serial}." if new_serial else "Asset collected back completely due to consumer status change."
-            active_custody.notes = f"Closed: {swap_msg} Details: {notes or 'No extra notes provided.'}"
-            active_custody.save()
-
-            # 3. Dynamically build clean system audit notes for the 'return' log
+            # 2. Dynamically build clean system audit notes for the trace log
+            is_offboarding = requested_action in ['layoff', 'retired', 'return', 'stock']
+            is_maintenance = requested_action == 'maintenance' or 'repair' in reason_input.lower()
+            
             if requested_action == 'retired':
                 system_notes = "Returned automatically because employee retired."
             elif requested_action == 'layoff':
                 system_notes = "Returned automatically because employee was laid off."
-            elif requested_action == 'upgrade':
+            elif new_serial and requested_action == 'upgrade':
                 system_notes = f"Returned automatically because upgrade to asset S/N: {new_serial}."
-            else:
+            elif new_serial:
                 system_notes = f"Returned automatically due to replacement with asset S/N: {new_serial}."
+            else:
+                system_notes = "Returned to maintenance/repair or stock."
 
             if notes:
-                system_notes += f" User Notes: {notes}"
+                system_notes += f" Notes: {notes}"
 
-            # Create the 'return' movement entry in the tracking history
+            # Determine exact entry action_type for tracking record
+            valid_action_choices = dict(ConsumerCustody.ACTION_CHOICES)
+            if is_maintenance:
+                entry_action_type = 'maintenance'
+            elif requested_action in valid_action_choices:
+                entry_action_type = requested_action
+            else:
+                entry_action_type = 'return'
+
+            # 3. Create NEW custody tracking entry (Clear employee/branch if returning to stock/maintenance)
+            # If there is no new replacement asset assigned, employee & branch MUST be None to clear assignment.
+            is_returning_to_stock = not new_serial
+
             ConsumerCustody.objects.create(
                 asset=old_asset,
-                employee=active_custody.employee,
-                branch_structure=active_custody.branch_structure,
-                action_type='return',
+                employee=None if is_returning_to_stock else active_custody.employee,
+                branch_structure=None if is_returning_to_stock else active_custody.branch_structure,
+                action_type=entry_action_type,
                 assignment_date=current_date,
                 assigned_by=it_technician,
                 reason=reason_input,
                 notes=system_notes
             )
             
-            # 4. Update the Old Asset Status in base_asset (hardware_assets) table
-            if is_offboarding or requested_action == 'upgrade':
-                old_asset.status = 'in_stock'       # Sends directly back to inventory
+            # 4. Update Old Asset Status in BaseAsset table
+            if is_offboarding or (new_serial and requested_action == 'upgrade') or is_returning_to_stock:
+                old_asset.status = 'in_stock'
             else:
-                old_asset.status = 'maintenance'    # Standard issued replacements go to maintenance checkups
+                old_asset.status = 'maintenance'
                 
             old_asset.save()
 
-            # 5. Handle issuing the NEW asset ONLY if it was provided in the Postman payload
+            # 5. Handle issuing the NEW asset ONLY if provided
             if new_asset:
                 ConsumerCustody.objects.create(
                     asset=new_asset,
@@ -651,20 +735,16 @@ def replace_consumer_asset(request):
                     notes=f"Issued automatically to replace asset S/N: {old_serial}"
                 )
 
-                # Set new asset status to assigned
                 new_asset.status = 'assigned'
                 new_asset.save()
 
-        # Dynamic return message structure
-        msg = "Asset successfully returned and logged to inventory." if not new_serial else "Hardware replacement log committed successfully."
+        msg = "Asset successfully processed and status updated."
         return Response({"message": msg}, status=status.HTTP_200_OK)
 
     except BaseAsset.DoesNotExist:
         return Response({"error": "Failed to map requested serial numbers to existing objects."}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
-        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR) 
-
-
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)   
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def replace_structure_asset(request):
@@ -754,9 +834,8 @@ def replace_structure_asset(request):
 def get_asset_history(request, serial_number):
     """
     API view to fetch the tracking log history for a SPECIFIC asset by its serial number.
-    Supports both employee personal custody and structural layout assignment seamlessly.
+    Includes maintenance, repaired status logs, and asset current status columns.
     """
-    # 🔒 Authorization Check
     if not request.user.has_perm('custody.view_consumercustody'):
         return Response(
             {"error": "You do not have permission to view asset history logs."}, 
@@ -764,7 +843,6 @@ def get_asset_history(request, serial_number):
         )
 
     try:
-        # Include direct 'branch_structure' relation alongside employee structure relations
         history = ConsumerCustody.objects.select_related(
             'asset', 
             'asset__category', 
@@ -784,10 +862,8 @@ def get_asset_history(request, serial_number):
             asset = log.asset
             cat = asset.category if asset else None
             
-            # 💡 Fallback to direct log.branch_structure if log.employee is None
             struct = log.branch_structure or (emp.branch_structure if emp else None)
             
-            # 🛡️ Safe extraction for location details
             branch_name = None
             if struct and getattr(struct, 'branch', None):
                 branch_name = getattr(struct.branch, 'name_en', None) or getattr(struct.branch, 'branch_name', None) or str(struct.branch)
@@ -800,9 +876,10 @@ def get_asset_history(request, serial_number):
             if struct and getattr(struct, 'department', None):
                 department_name = getattr(struct.department, 'name', None) or str(struct.department)
 
-            # 📦 Base asset metadata
             asset_data = {
                 "asset_code": getattr(asset, 'asset_code', None) if asset else None,
+                "current_status": getattr(asset, 'status', None) if asset else None,
+                "current_status_display": asset.get_status_display() if asset and hasattr(asset, 'get_status_display') else getattr(asset, 'status', None),
                 "category_name_en": cat.name_en if cat else None,
                 "category_name_ar": cat.name_ar if cat else None,
                 "brand": asset.brand if asset else None,
@@ -810,7 +887,6 @@ def get_asset_history(request, serial_number):
                 "serial_number": asset.serial_number if asset else None,
             }
 
-            # 💻 Attach specs if category is computer/laptop
             if cat and cat.name_en.lower() in ['computer', 'pc', 'laptop']:
                 comp_specs = getattr(asset, 'computerasset', None)
                 if comp_specs:
@@ -821,13 +897,12 @@ def get_asset_history(request, serial_number):
                         "os": getattr(comp_specs, 'os', None),
                     }
 
-            # Assemble log entry
             report.append({
                 "custody_id": log.id,
                 "action_type": log.action_type,
                 "action_display": log.get_action_type_display() if hasattr(log, 'get_action_type_display') else log.action_type,
                 "action_date": log.assignment_date,
-                "return_date": log.return_date,
+                "return_date": getattr(log, 'return_date', None),
                 
                 "assignment_target": {
                     "type": "employee" if emp else "structure",
@@ -858,9 +933,7 @@ def get_asset_history(request, serial_number):
 @permission_classes([IsAuthenticated])
 def get_global_custody_history(request):
     """
-    API view to fetch the complete tracking log history for ALL assets and consumers.
-    Optimized performance to handle both employee personal custody and direct structural layouts,
-    explicitly including tracking duration timelines.
+    API view to fetch the last 10 tracking log records for assets and consumers.
     """
     # 🔒 Authorization Check
     if not request.user.has_perm('custody.view_consumercustody'):
@@ -870,14 +943,28 @@ def get_global_custody_history(request):
         )
 
     try:
-        # Optimizing with select_related for structural layouts and employees
-        global_history = ConsumerCustody.objects.select_related(
+        # Optional limit param, defaulting to 10
+        try:
+            limit = int(request.query_params.get('limit', 10))
+            if limit <= 0:
+                limit = 10
+        except (ValueError, TypeError):
+            limit = 10
+
+        queryset = ConsumerCustody.objects.select_related(
             'asset', 
             'asset__category', 
             'employee__branch_structure', 
             'branch_structure',  
             'assigned_by'
-        ).all().order_by('-created_at')
+        )
+
+        # Optional filter if you only want assignment logs (e.g. ?assignments_only=true)
+        if request.query_params.get('assignments_only', '').lower() == 'true':
+            queryset = queryset.filter(action_type__iexact='assign')
+
+        # Slice [:limit] at the DB level so only the last 10 records are fetched
+        global_history = queryset.order_by('-created_at')[:limit]
 
         report = []
         for log in global_history:
@@ -902,7 +989,6 @@ def get_global_custody_history(request):
                 sector_name = (
                     getattr(struct.sector, 'name', None) or 
                     getattr(struct.sector, 'sector_name', None) or 
-                    getattr(struct.sector, 'name', None) or 
                     str(struct.sector)
                 )
             # Safe extraction for Department Name
@@ -911,13 +997,16 @@ def get_global_custody_history(request):
                 department_name = (
                     getattr(struct.department, 'name', None) or 
                     getattr(struct.department, 'department_name', None) or 
-                    getattr(struct.department, 'name', None) or 
                     str(struct.department)
                 )
 
             # Determine the dynamic display string and type details
             if emp:
-                assigned_to_display = getattr(emp, 'name_en', None) or getattr(emp, 'name_ar', None) or f"Emp Code: {emp.employee_code}"
+                assigned_to_display = (
+                    getattr(emp, 'name_en', None) or 
+                    getattr(emp, 'name_ar', None) or 
+                    f"Emp Code: {emp.employee_code}"
+                )
                 assignment_type = "employee"
             else:
                 assigned_to_display = branch_name or "Unknown Location"
@@ -929,11 +1018,11 @@ def get_global_custody_history(request):
                 "action_type": log.action_type,
                 "action_display": log.get_action_type_display() if hasattr(log, 'get_action_type_display') else log.action_type,
                 
-                # 🌟 Core Timeline Dates from custody_consumercustody
-                "assignment_date": log.assignment_date,  # When the assignment started
-                "return_date": log.return_date,          # When the asset was returned (null if active)
-                "created_at": log.created_at,            # System timestamp
-                "updated_at": log.updated_at,            # Last update timestamp
+                # Core Timeline Dates from custody_consumercustody
+                "assignment_date": log.assignment_date,
+                "return_date": log.return_date,
+                "created_at": log.created_at,
+                "updated_at": log.updated_at,
                 
                 # Core Asset Details
                 "brand": asset.brand if asset else None,
@@ -979,109 +1068,130 @@ def get_global_custody_history(request):
             {"error": str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
+    
+from rest_framework.pagination import PageNumberPagination
+from django.db.models import Q
+
+class ActiveAssignmentPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 200
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_all_active_assignments(request):
-    """
-    API view to get all currently assigned hardware assets and the entities holding them.
-    Filters out returned assets (return_date IS NULL) and supports both employee and direct structural custody.
-    Explicitly joins with ComputerAsset from the hw_spec app to return asset specs.
-    """
-    # 🔒 Authorization Check
     if not request.user.has_perm('custody.view_consumercustody'):
         return Response(
-            {"error": "You do not have permission to view active assignments."}, 
+            {"error": "You do not have permission to view active assignments."},
             status=status.HTTP_403_FORBIDDEN
         )
 
     try:
-        # 🌟 Cleaned select_related (removed non-existent 'branch_structure')
-        active_assignments = ConsumerCustody.objects.filter(
+        # 1. Join all related tables in ONE SQL query (fixes N+1 queries)
+        qs = ConsumerCustody.objects.filter(
             action_type='issue',
             return_date__isnull=True
         ).select_related(
             'asset',
-            'employee__branch_structure',
-            'assigned_by'
-        ).order_by('-assignment_date')
+            'asset__category',
+            'asset__computerasset',
+            'employee',
+            'employee__branch_structure__branch',
+            'employee__branch_structure__sector',
+            'employee__branch_structure__department',
+            'branch_structure__branch',
+            'branch_structure__sector',
+            'branch_structure__department',
+        ).order_by('-assignment_date', '-id')
+
+        # 2. Server-side filters so callers don't download the whole table
+        search = request.query_params.get('search', '').strip()
+        if search:
+            qs = qs.filter(
+                Q(asset__brand__icontains=search) |
+                Q(asset__model_or_pn__icontains=search) |
+                Q(asset__serial_number__icontains=search) |
+                Q(asset__asset_code__icontains=search) |
+                Q(employee__name_en__icontains=search) |
+                Q(employee__name_ar__icontains=search) |
+                Q(employee__employee_code__icontains=search) |
+                Q(employee__branch_structure__branch__name_en__icontains=search) |
+                Q(branch_structure__branch__name_en__icontains=search)
+            )
+
+        assignment_type = request.query_params.get('assignment_type', '').strip().lower()
+        if assignment_type == 'employee':
+            qs = qs.filter(employee__isnull=False)
+        elif assignment_type == 'structure':
+            qs = qs.filter(employee__isnull=True)
+
+        branch = request.query_params.get('branch', '').strip()
+        if branch:
+            qs = qs.filter(
+                Q(employee__branch_structure__branch__name_en__iexact=branch) |
+                Q(branch_structure__branch__name_en__iexact=branch)
+            )
+
+        employee_code = request.query_params.get('employee_code', '').strip()
+        if employee_code:
+            qs = qs.filter(employee__employee_code=employee_code)
+
+        serial = request.query_params.get('serial', '').strip()
+        if serial:
+            qs = qs.filter(asset__serial_number=serial)
+
+        asset_code = request.query_params.get('asset_code', '').strip()
+        if asset_code:
+            qs = qs.filter(asset__asset_code=asset_code)
+
+        # 3. Paginate if ?page= is passed (keeps backward compatibility if omitted)
+        paginator = ActiveAssignmentPagination()
+        if 'page' in request.query_params:
+            page_qs = paginator.paginate_queryset(qs, request)
+            items = page_qs
+            is_paginated = True
+        else:
+            items = qs
+            is_paginated = False
+
+        # Distinct branches for dropdowns when paginated
+        branches = list(
+            ConsumerCustody.objects.filter(action_type='issue', return_date__isnull=True)
+            .exclude(employee__branch_structure__branch__name_en__isnull=True)
+            .values_list('employee__branch_structure__branch__name_en', flat=True)
+            .distinct()
+            .order_by('employee__branch_structure__branch__name_en')
+        )
 
         data = []
-        for custody in active_assignments:
+        for custody in items:
             emp = custody.employee
             asset = custody.asset
-            
-            # 💡 Derive branch structure safely via employee
-            struct = getattr(emp, 'branch_structure', None) if emp else None
-            
-            # 🛡️ Safe extraction for location details
-            branch_name = None
-            if struct and getattr(struct, 'branch', None):
-                branch_name = (
-                    getattr(struct.branch, 'name_en', None) or 
-                    getattr(struct.branch, 'branch_name', None) or 
-                    getattr(struct.branch, 'name', None) or 
-                    str(struct.branch)
-                )
-            
-            sector_name = None
-            if struct and getattr(struct, 'sector', None):
-                sector_name = (
-                    getattr(struct.sector, 'sector_name', None) or 
-                    getattr(struct.sector, 'name', None) or 
-                    getattr(struct.sector, 'sec_name', None) or 
-                    str(struct.sector)
-                )    
-            
-            department_name = None
-            if struct and getattr(struct, 'department', None):
-                department_name = (
-                    getattr(struct.department, 'name_en', None) or 
-                    getattr(struct.department, 'department_name', None) or 
-                    getattr(struct.department, 'name', None) or 
-                    str(struct.department)
-                )
+            struct = getattr(emp, 'branch_structure', None) if emp else getattr(custody, 'branch_structure', None)
 
-            # 🛠️ Multi-Table Inheritance: Extract specialized specifications from ComputerAsset
+            branch_name = getattr(getattr(struct, 'branch', None), 'name_en', None) if struct else None
+            sector_name = getattr(getattr(struct, 'sector', None), 'sector_name', None) if struct else None
+            department_name = getattr(getattr(struct, 'department', None), 'name_en', None) if struct else None
+
             asset_specs = {}
-            if asset:
-                comp_subclass = None
-                
-                # 1. Standard Django reverse lookup matching lowercased class name
-                if hasattr(asset, 'computerasset'):
-                    try:
-                        comp_subclass = asset.computerasset
-                    except Exception:
-                        pass
-                
-                # 2. Fallback direct DB lookup using primary key link (asset_code)
-                if not comp_subclass:
-                    try:
-                        from apps.hardware_specs.models import ComputerAsset
-                        comp_subclass = ComputerAsset.objects.filter(
-                            baseasset_ptr_id=asset.asset_code
-                        ).first()
-                    except Exception:
-                        pass
+            comp_subclass = getattr(asset, 'computerasset', None) if asset else None
+            if comp_subclass:
+                asset_specs = {
+                    "pc_type": comp_subclass.pc_type,
+                    "processor": comp_subclass.processor,
+                    "memory_ram": comp_subclass.memory_ram,
+                    "hard_disk": comp_subclass.hard_disk,
+                    "bag_brand": comp_subclass.bag_brand,
+                    "bag_model_or_description": comp_subclass.bag_model_or_description,
+                }
 
-                # Populate data fields
-                if comp_subclass:
-                    asset_specs = {
-                        "pc_type": getattr(comp_subclass, 'pc_type', None),
-                        "processor": getattr(comp_subclass, 'processor', None),
-                        "memory_ram": getattr(comp_subclass, 'memory_ram', None),
-                        "hard_disk": getattr(comp_subclass, 'hard_disk', None),
-                        "bag_brand": getattr(comp_subclass, 'bag_brand', None),
-                        "bag_model_or_description": (
-                            getattr(comp_subclass, 'bag_model_or_description', None) or 
-                            getattr(comp_subclass, 'bag_model_or_descrp', None)
-                        ),
-                    }
+            cat_obj = getattr(asset, 'category', None) if asset else None
+            category_name = getattr(cat_obj, 'name_en', None) or getattr(cat_obj, 'name', None)
 
             data.append({
                 "assignment_id": custody.id,
                 "assignment_date": custody.assignment_date,
                 "notes": custody.notes,
-                
                 "employee": {
                     "employee_code": emp.employee_code if emp else None,
                     "name_en": emp.name_en if emp else None,
@@ -1089,27 +1199,30 @@ def get_all_active_assignments(request):
                     "branch": branch_name,
                     "sector": sector_name,
                     "department": department_name,
-                    "assignment_type": "employee" if emp else "structure"
+                    "assignment_type": "employee" if emp else "structure",
                 },
-                
                 "asset": {
-                    "id": asset.asset_code if asset else None,  # Updated to asset_code
+                    "id": asset.asset_code if asset else None,
                     "asset_code": asset.asset_code if asset else None,
                     "serial_number": asset.serial_number if asset else None,
                     "brand": asset.brand if asset else None,
                     "model_or_pn": asset.model_or_pn if asset else None,
                     "status": asset.status if asset else None,
-                    "specs": asset_specs
-                }
+                    "category": category_name,
+                    "specs": asset_specs,
+                },
             })
+
+        if is_paginated:
+            resp = paginator.get_paginated_response(data)
+            resp.data['branches'] = branches
+            return resp
 
         return Response(data, status=status.HTTP_200_OK)
 
     except Exception as e:
-        return Response(
-            {"error": str(e)},
-            status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_assigned_assets_count(request):
@@ -1160,8 +1273,8 @@ from .models import ConsumerCustody
 def get_filtered_and_searched_assets_in_custody(request):
     """
     Function-based API view supporting global free-text search, multi-field dropdown 
-    filtering, category-specific spec resolution (Computer, Monitor, Printer, Tablet), 
-    and optional unpaginated exports via `?all=true`.
+    filtering, category-specific spec resolution, and optional unpaginated exports via `?all=true`.
+    Uses subqueries to strictly evaluate the latest custody record per asset.
     """
     if not request.user.has_perm('custody.view_consumercustody'):
         return Response(
@@ -1174,7 +1287,6 @@ def get_filtered_and_searched_assets_in_custody(request):
     search_query = request.query_params.get('search', None)
     export_all = request.query_params.get('all', 'false').lower() == 'true'
 
-    # Filter params for dropdowns (support string names & numeric IDs)
     filter_brand = request.query_params.get('brand', None)
     filter_pc_type = request.query_params.get('pc_type', None)
     
@@ -1188,10 +1300,17 @@ def get_filtered_and_searched_assets_in_custody(request):
     filter_dept_id = request.query_params.get('department_id', None)
 
     try:
-        # Base Queryset targeting active custody assignments
+        # 🌟 Subquery to fetch the ID of the single LATEST custody log for each asset
+        latest_custody_subquery = ConsumerCustody.objects.filter(
+            asset_id=OuterRef('asset_id')
+        ).order_by('-id').values('id')[:1]
+
+        # 🌟 Base Queryset: Fetch ONLY logs that are the latest record AND action_type is 'issue', 'maintenance', or 'received'
         active_assignments = ConsumerCustody.objects.filter(
-            action_type='issue',
-            return_date__isnull=True
+            id=Subquery(latest_custody_subquery),
+            action_type__in=['issue', 'maintenance', 'received'],
+            return_date__isnull=True,
+            asset__status__in=['assigned', 'maintenance', 'received']  # Ensures returned/in_stock assets do not appear
         ).select_related(
             'asset__category', 
             'asset__computerasset',
@@ -1289,7 +1408,7 @@ def get_filtered_and_searched_assets_in_custody(request):
                     Q(employee__branch_structure__department__name_en__icontains=d_val)
                 )
 
-        # 4. Global Search Filter (Updated to use asset_code instead of id)
+        # 4. Global Search Filter
         if search_query and search_query.strip():
             term = search_query.strip()
             
@@ -1311,7 +1430,6 @@ def get_filtered_and_searched_assets_in_custody(request):
                 Q(asset__printerasset__ip_address_eth__icontains=term)
             )
 
-            # Updated asset ID lookup to asset_code
             if term.isdigit():
                 search_conditions |= Q(asset__asset_code=int(term))
             else:
@@ -1338,17 +1456,15 @@ def get_filtered_and_searched_assets_in_custody(request):
             page = paginator.paginate_queryset(active_assignments, request)
             target_assignments = page if page is not None else active_assignments
 
-        # 6. Data Construction and Specification Extraction
+        # 6. Data Construction
         data = []
         for custody in target_assignments:
             emp = custody.employee
             asset = custody.asset
             cat = asset.category if asset else None
 
-            # Resolve Branch Structure
             struct = custody.branch_structure if custody.branch_structure else (emp.branch_structure if emp else None)
 
-            # Structure Name Extraction
             branch_name = None
             if struct and getattr(struct, 'branch', None):
                 b = struct.branch
@@ -1364,7 +1480,6 @@ def get_filtered_and_searched_assets_in_custody(request):
                 d = struct.department
                 department_name = getattr(d, 'name', None) or getattr(d, 'name_en', None) or getattr(d, 'department_name', None)
 
-            # Specification Dictionary Population
             specs_dict = {}
             if asset:
                 comp = getattr(asset, 'computerasset', None) or getattr(asset, 'computer', None)
@@ -1375,57 +1490,31 @@ def get_filtered_and_searched_assets_in_custody(request):
                         "processor": getattr(comp, 'processor', None),
                         "ram": getattr(comp, 'memory_ram', None),
                         "hard_disk": getattr(comp, 'hard_disk', None),
+                        
                         "bag_brand": getattr(comp, 'bag_brand', None),
                         "bag_model_or_description": getattr(comp, 'bag_model_or_description', None),
+                        
                         "keyboard_brand": getattr(comp, 'keyboard_brand', None),
                         "keyboard_model": getattr(comp, 'keyboard_model', None),
                         "keyboard_serial": getattr(comp, 'keyboard_serial', None),
+                        
                         "monitor_brand": getattr(comp, 'monitor_brand', None),
                         "monitor_inches": getattr(comp, 'monitor_inches', None),
                         "monitor_model": getattr(comp, 'monitor_model', None),
                         "monitor_serial": getattr(comp, 'monitor_serial', None),
+                        
                         "mouse_brand": getattr(comp, 'mouse_brand', None),
                         "mouse_model": getattr(comp, 'mouse_model', None),
                         "mouse_serial": getattr(comp, 'mouse_serial', None),
-                    }
-                elif getattr(asset, 'monitorasset', None) or getattr(asset, 'monitor', None):
-                    mon = getattr(asset, 'monitorasset', None) or getattr(asset, 'monitor', None)
-                    specs_dict = {
-                        "spec_type": "monitor",
-                        "inches": getattr(mon, 'inches', None),
-                        "is_meeting_room_tv": getattr(mon, 'is_meeting_room_tv', None),
-                        "is_curved": getattr(mon, 'is_curved', None),
-                        "color": getattr(mon, 'color', None),
-                        "location_details": getattr(mon, 'location_details', None),
-                        "part_number": getattr(mon, 'part_number', None),
                     }
                 elif getattr(asset, 'printerasset', None) or getattr(asset, 'printer', None):
                     ptr = getattr(asset, 'printerasset', None) or getattr(asset, 'printer', None)
                     specs_dict = {
                         "spec_type": "printer",
                         "printer_type": getattr(ptr, 'printer_type', None),
-                        "connection_type": getattr(ptr, 'connection_type', None),
-                        "active_connection": getattr(ptr, 'active_connection', None),
-                        "cartridge_color": getattr(ptr, 'cartridge_color', None),
-                        "cartridge_number": getattr(ptr, 'cartridge_number', None),
-                        "ink_details": getattr(ptr, 'ink_details', None),
                         "ip_address_eth": getattr(ptr, 'ip_address_eth', None),
-                        "mac_address_eth": getattr(ptr, 'mac_address_eth', None),
-                        "mac_address_wifi": getattr(ptr, 'mac_address_wifi', None),
-                        "multifunctions": getattr(ptr, 'multifunctions', None),
-                        "printer_color": getattr(ptr, 'printer_color', None),
-                        "technology": getattr(ptr, 'technology', None),
-                    }
-                elif getattr(asset, 'tabletasset', None) or getattr(asset, 'tablet', None):
-                    tab = getattr(asset, 'tabletasset', None) or getattr(asset, 'tablet', None)
-                    specs_dict = {
-                        "spec_type": "tablet",
-                        "device_item_type": getattr(tab, 'device_item_type', None),
-                        "storage_ram": getattr(tab, 'storage_ram', None),
-                        "screen_color_specs": getattr(tab, 'screen_color_specs', None),
                     }
 
-            # Updated asset dictionary to return asset_code
             asset_data = {
                 "id": asset.asset_code if asset else None,
                 "asset_code": asset.asset_code if asset else None,
@@ -1468,8 +1557,8 @@ def get_filtered_and_searched_assets_in_custody(request):
         return Response(
             {"error": str(e)},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
-        )     
-
+        )
+    
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -1486,7 +1575,7 @@ def get_assigned_assets_by_category(request):
     """
     Function-based API view supporting standard pagination as well as 
     unpaginated export downloads via `?all=true`. Returns Category-specific specs.
-    Handles asset status mapping and safely checks model string representations.
+    Safely references asset_code instead of non-existent asset.id attribute.
     """
     if not request.user.has_perm('custody.view_consumercustody'):
         return Response(
@@ -1541,7 +1630,10 @@ def get_assigned_assets_by_category(request):
             asset = custody.asset
             cat = asset.category if asset else None
 
-            # Resolve structure (either from explicit custody assignment or employee structure)
+            # Safe asset code extraction
+            asset_code_val = getattr(asset, 'asset_code', None) if asset else None
+
+            # Resolve structure
             struct = custody.branch_structure if custody.branch_structure else (emp.branch_structure if emp else None)
 
             # 1. Branch Name Mapping
@@ -1565,7 +1657,6 @@ def get_assigned_assets_by_category(request):
             # Category-Specific Specs Extraction
             specs_dict = {}
             if asset:
-                # Computers / Laptops / PCs
                 comp = getattr(asset, 'computerasset', None) or getattr(asset, 'computer', None)
                 if comp:
                     specs_dict = {
@@ -1587,7 +1678,6 @@ def get_assigned_assets_by_category(request):
                         "mouse_model": getattr(comp, 'mouse_model', None),
                         "mouse_serial": getattr(comp, 'mouse_serial', None),
                     }
-                # Monitors
                 elif getattr(asset, 'monitorasset', None) or getattr(asset, 'monitor', None):
                     mon = getattr(asset, 'monitorasset', None) or getattr(asset, 'monitor', None)
                     specs_dict = {
@@ -1599,7 +1689,6 @@ def get_assigned_assets_by_category(request):
                         "location_details": getattr(mon, 'location_details', None),
                         "part_number": getattr(mon, 'part_number', None),
                     }
-                # Printers
                 elif getattr(asset, 'printerasset', None) or getattr(asset, 'printer', None):
                     ptr = getattr(asset, 'printerasset', None) or getattr(asset, 'printer', None)
                     specs_dict = {
@@ -1617,7 +1706,6 @@ def get_assigned_assets_by_category(request):
                         "printer_color": getattr(ptr, 'printer_color', None),
                         "technology": getattr(ptr, 'technology', None),
                     }
-                # Tablets
                 elif getattr(asset, 'tabletasset', None) or getattr(asset, 'tablet', None):
                     tab = getattr(asset, 'tabletasset', None) or getattr(asset, 'tablet', None)
                     specs_dict = {
@@ -1628,7 +1716,8 @@ def get_assigned_assets_by_category(request):
                     }
 
             asset_data = {
-                "id": asset.id if asset else None,
+                "id": asset_code_val,
+                "asset_code": asset_code_val,
                 "serial_number": asset.serial_number if asset else None,
                 "brand": asset.brand if asset else None,
                 "model_or_pn": asset.model_or_pn if asset else None,
@@ -1645,7 +1734,7 @@ def get_assigned_assets_by_category(request):
                 "assignment_id": custody.id,
                 "assignment_date": custody.assignment_date,
                 "notes": custody.notes,
-                "asset_id": asset.id if asset else None,
+                "asset_id": asset_code_val,
                 "employee": {
                     "employee_code": getattr(emp, 'employee_code', None) if emp else None,
                     "name_en": getattr(emp, 'name_en', None) if emp else None,
@@ -2104,41 +2193,1129 @@ def get_next_asset_code():
         return str(int(last_asset.asset_code) + 1)
     return "1"
 
-def clean_val(row, idx):
-    """Safely retrieves and cleans column values from a DataFrame row, removing float .0 suffixes."""
-    if idx < len(row) and pd.notna(row[idx]):
-        val = row[idx]
+# def clean_val(row, idx):
+#     """Safely retrieves and cleans column values from a DataFrame row, removing float .0 suffixes."""
+#     if idx < len(row) and pd.notna(row[idx]):
+#         val = row[idx]
         
-        if isinstance(val, float) and val.is_integer():
-            val = int(val)
+#         if isinstance(val, float) and val.is_integer():
+#             val = int(val)
             
-        val_str = str(val).strip()
+#         val_str = str(val).strip()
         
-        if val_str.endswith('.0'):
-            val_str = val_str[:-2]
+#         if val_str.endswith('.0'):
+#             val_str = val_str[:-2]
             
-        return val_str if val_str.lower() != 'nan' and val_str != '' else None
+#         return val_str if val_str.lower() != 'nan' and val_str != '' else None
+#     return None
+
+# @api_view(['POST'])
+# @permission_classes([IsAuthenticated])
+# def import_computers_from_excel(request):
+#     """
+#     API view to process bulk importing and assignment of Computers from structured Excel sheet.
+#     Handles positional extractions, organizational lookups safely, and skips blank trailing rows.
+#     """
+#     if not request.user.has_perm('custody.add_consumercustody'):
+#         return Response(
+#             {"error": "You do not have permission to import and assign computer custody."}, 
+#             status=status.HTTP_403_FORBIDDEN
+#         )
+
+#     file = request.FILES.get('file')
+    
+#     # 1. Validate File Upload
+#     if not file:
+#         return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+    
+#     if not (file.name.endswith('.xls') or file.name.endswith('.xlsx')):
+#         return Response({"error": "Invalid file type. Please upload an Excel sheet (.xls, .xlsx)."}, status=status.HTTP_400_BAD_REQUEST)
+
+#     # 2. Fetch or Create Required 'Computer' AssetCategory
+#     computer_category = AssetCategory.objects.filter(name_en__iexact="Computer").first()
+#     if not computer_category:
+#         computer_category = AssetCategory.objects.filter(id=8).first()
+#     if not computer_category:
+#         computer_category, _ = AssetCategory.objects.get_or_create(
+#             name_en="Computer",
+#             defaults={"name_ar": "حواسب وآلات حاسبة", "category_type": "base_asset", "code": "PC"}
+#         )
+
+#     try:
+#         # Read file with dtype=str to preserve exact codes and leading zeros
+#         df = pd.read_excel(file, sheet_name=0, header=None, skiprows=4, dtype=str)
+        
+#         success_logs = []
+#         error_logs = []
+#         processed_serials_in_file = set()
+
+#         for index, row in df.iterrows():
+#             row_number = index + 5  # Offsets skipped headers and zero-based index
+
+#             # ------------------------------------------------------------------
+#             # STEP A: Extract raw row strings BEFORE touching database or transactions
+#             # ------------------------------------------------------------------
+#             branch_name = clean_val(row, 0)
+#             sector_name = clean_val(row, 1)
+#             dept_name   = clean_val(row, 2)
+#             emp_code    = clean_val(row, 3)
+#             emp_name    = clean_val(row, 4)
+
+#             laptop_flag  = clean_val(row, 7)
+#             desktop_flag = clean_val(row, 9)
+#             pc_type = "Laptop" if laptop_flag else "Desktop"
+
+#             brand       = clean_val(row, 11)
+#             model       = clean_val(row, 12)
+#             serial_num  = clean_val(row, 13)
+#             processor   = clean_val(row, 14)
+#             memory      = clean_val(row, 15)
+#             hard_disk   = clean_val(row, 16)
+
+#             mon_brand   = clean_val(row, 18)
+#             mon_model   = clean_val(row, 19)
+#             mon_inches  = clean_val(row, 20)
+#             mon_serial  = clean_val(row, 21)
+
+#             kb_brand    = clean_val(row, 24)
+#             kb_model    = clean_val(row, 25)
+#             kb_serial   = clean_val(row, 26)
+
+#             ms_brand    = clean_val(row, 28)
+#             ms_model    = clean_val(row, 29)
+#             ms_serial   = clean_val(row, 30)
+
+#             bag_brand   = clean_val(row, 32)
+#             bag_desc    = clean_val(row, 33)
+
+#             # ------------------------------------------------------------------
+#             # STEP B: Skip empty trailing rows (like Row 84) BEFORE database calls
+#             # ------------------------------------------------------------------
+#             if not serial_num and not any([branch_name, sector_name, dept_name, emp_code, brand, model]):
+#                 continue
+
+#             if not serial_num:
+#                 error_logs.append(f"Row {row_number}: Skipped - Serial Number is missing.")
+#                 continue
+                
+#             if not emp_code:
+#                 error_logs.append(f"Row {row_number}: Skipped - Employee Code is missing.")
+#                 continue
+
+#             if serial_num in processed_serials_in_file:
+#                 error_logs.append(f"Row {row_number}: Skipped - Duplicate Serial Number '{serial_num}' found multiple times in this file.")
+#                 continue
+            
+#             processed_serials_in_file.add(serial_num)
+
+#             # ------------------------------------------------------------------
+#             # STEP C: Database Execution inside isolated atomic block
+#             # ------------------------------------------------------------------
+#             try:
+#                 with transaction.atomic():
+#                     # 1. Database Duplicate Check
+#                     existing_base_asset = BaseAsset.objects.filter(serial_number=serial_num).first()
+#                     computer = None
+
+#                     if existing_base_asset:
+#                         if existing_base_asset.status == 'assigned':
+#                             error_logs.append(f"Row {row_number}: Skipped - Asset '{serial_num}' is already assigned to an employee.")
+#                             continue
+#                         elif existing_base_asset.status in ['maintenance', 'scrapped']:
+#                             status_display = existing_base_asset.get_status_display()
+#                             error_logs.append(f"Row {row_number}: Skipped - Asset '{serial_num}' cannot be assigned (Status: {status_display}).")
+#                             continue
+                        
+#                         try:
+#                             computer = existing_base_asset.computerasset
+#                         except ComputerAsset.DoesNotExist:
+#                             error_logs.append(f"Row {row_number}: Skipped - Serial '{serial_num}' exists under a non-computer category.")
+#                             continue
+
+#                     # 2. Safe Organization Lookups
+#                     branch = None
+#                     if branch_name:
+#                         branch = Branch.objects.filter(
+#                             Q(name_en__iexact=branch_name) | Q(name_ar__iexact=branch_name)
+#                         ).first()
+                    
+#                     if not branch:
+#                         error_logs.append(f"Row {row_number}: Skipped - Branch '{branch_name}' does not exist.")
+#                         continue
+                        
+#                     sector = None
+#                     if sector_name:
+#                         sector = Sector.objects.filter(sector_name__iexact=sector_name).first()
+                    
+#                     if not sector:
+#                         error_logs.append(f"Row {row_number}: Skipped - Sector '{sector_name}' does not exist.")
+#                         continue
+                        
+#                     department = None
+#                     if dept_name:
+#                         department = Department.objects.filter(name__iexact=dept_name).first()
+                    
+#                     if not department:
+#                         error_logs.append(f"Row {row_number}: Skipped - Department '{dept_name}' does not exist.")
+#                         continue
+
+#                     branch_struct, _ = BranchStructure.objects.get_or_create(
+#                         branch=branch,
+#                         sector=sector,
+#                         department=department
+#                     )
+
+#                     # 3. Safe Employee Lookup
+#                     employee, _ = Employee.objects.get_or_create(
+#                         employee_code=emp_code.strip(),
+#                         defaults={
+#                             'name_ar': emp_name or emp_code.strip(),
+#                             'branch_structure': branch_struct
+#                         }
+#                     )
+
+#                     # 4. Create or Update Computer Asset
+#                     if computer:
+#                         computer.brand = brand or computer.brand
+#                         computer.model_or_pn = model or computer.model_or_pn
+#                         computer.pc_type = pc_type or computer.pc_type
+#                         computer.processor = processor or computer.processor
+#                         computer.memory_ram = memory or computer.memory_ram
+#                         computer.hard_disk = hard_disk or computer.hard_disk
+
+#                         computer.monitor_brand = mon_brand
+#                         computer.monitor_model = mon_model
+#                         computer.monitor_inches = mon_inches
+#                         computer.monitor_serial = mon_serial
+
+#                         computer.keyboard_brand = kb_brand
+#                         computer.keyboard_model = kb_model
+#                         computer.keyboard_serial = kb_serial
+
+#                         computer.mouse_brand = ms_brand
+#                         computer.mouse_model = ms_model
+#                         computer.mouse_serial = ms_serial
+
+#                         computer.bag_brand = bag_brand
+#                         computer.bag_model_or_description = bag_desc
+
+#                         if not computer.created_at:
+#                             computer.created_at = timezone.now()
+
+#                         computer.save()
+#                     else:
+#                         new_asset_code = get_next_asset_code()
+#                         computer = ComputerAsset.objects.create(
+#                             asset_code=new_asset_code,
+#                             category=computer_category,
+#                             pc_type=pc_type,
+#                             serial_number=serial_num,
+#                             brand=brand or "Generic",
+#                             model_or_pn=model or "",
+#                             processor=processor,
+#                             memory_ram=memory,
+#                             hard_disk=hard_disk,
+#                             status='in_stock',
+#                             created_at=timezone.now(),
+#                             monitor_brand=mon_brand,
+#                             monitor_model=mon_model,
+#                             monitor_inches=mon_inches,
+#                             monitor_serial=mon_serial,
+#                             keyboard_brand=kb_brand,
+#                             keyboard_model=kb_model,
+#                             keyboard_serial=kb_serial,
+#                             mouse_brand=ms_brand,
+#                             mouse_model=ms_model,
+#                             mouse_serial=ms_serial,
+#                             bag_brand=bag_brand,
+#                             bag_model_or_description=bag_desc
+#                         )
+
+#                     # 5. Assign Custody
+#                     ConsumerCustody.objects.create(
+#                         asset=computer,
+#                         employee=employee,
+#                         branch_structure=None,
+#                         action_type='issue',
+#                         assignment_date=timezone.now().date(),
+#                         assigned_by=request.user if request.user.is_authenticated else None,
+#                         notes="Bulk imported and assigned via Excel"
+#                     )
+
+#                     computer.status = 'assigned'
+#                     if not computer.created_at:
+#                         computer.created_at = timezone.now()
+#                     computer.save()
+
+#                     success_logs.append(f"Row {row_number}: Successfully assigned Computer '{serial_num}' and accessories to Employee '{emp_code}'.")
+
+#             except Exception as row_error:
+#                 error_logs.append(f"Row {row_number}: Skipped due to error - {str(row_error)}")
+#                 continue
+
+#         return Response({
+#             "message": "File processing completed.",
+#             "success_count": len(success_logs),
+#             "error_count": len(error_logs),
+#             "success_logs": success_logs,
+#             "error_logs": error_logs
+#         }, status=status.HTTP_200_OK)
+
+#     except Exception as e:
+#         return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+# @api_view(['POST'])
+# @permission_classes([IsAuthenticated])
+# def import_computers_from_excel(request):
+#     """
+#     API view to process bulk importing and assignment of Computers from structured Excel sheet.
+#     Handles positional extractions, organizational lookups safely, and skips blank trailing rows.
+#     """
+#     if not request.user.has_perm('custody.add_consumercustody'):
+#         return Response(
+#             {"error": "You do not have permission to import and assign computer custody."}, 
+#             status=status.HTTP_403_FORBIDDEN
+#         )
+
+#     file = request.FILES.get('file')
+    
+#     # 1. Validate File Upload
+#     if not file:
+#         return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+    
+#     if not (file.name.endswith('.xls') or file.name.endswith('.xlsx')):
+#         return Response({"error": "Invalid file type. Please upload an Excel sheet (.xls, .xlsx)."}, status=status.HTTP_400_BAD_REQUEST)
+
+#     # 2. Fetch or Create Required 'Computer' AssetCategory
+#     computer_category = AssetCategory.objects.filter(name_en__iexact="Computer").first()
+#     if not computer_category:
+#         computer_category = AssetCategory.objects.filter(id=8).first()
+#     if not computer_category:
+#         computer_category, _ = AssetCategory.objects.get_or_create(
+#             name_en="Computer",
+#             defaults={"name_ar": "حواسب وآلات حاسبة", "category_type": "base_asset", "code": "PC"}
+#         )
+
+#     try:
+#         # Read file with dtype=str to preserve exact codes and leading zeros
+#         df = pd.read_excel(file, sheet_name=0, header=None, skiprows=4, dtype=str)
+        
+#         success_logs = []
+#         error_logs = []
+#         processed_serials_in_file = set()
+
+#         for index, row in df.iterrows():
+#             row_number = index + 5  # Offsets skipped headers and zero-based index
+
+#             # ------------------------------------------------------------------
+#             # STEP A: Extract raw row strings BEFORE touching database or transactions
+#             # ------------------------------------------------------------------
+#             branch_name = clean_val(row, 0)
+#             sector_name = clean_val(row, 1)
+#             dept_name   = clean_val(row, 2)
+#             emp_code    = clean_val(row, 3)
+#             emp_name    = clean_val(row, 4)
+
+#             laptop_flag  = clean_val(row, 7)
+#             desktop_flag = clean_val(row, 9)
+#             pc_type = "Laptop" if laptop_flag else "Desktop"
+
+#             brand       = clean_val(row, 11)
+#             model       = clean_val(row, 12)
+#             serial_num  = clean_val(row, 13)
+#             processor   = clean_val(row, 14)
+#             memory      = clean_val(row, 15)
+#             hard_disk   = clean_val(row, 16)
+
+#             mon_brand   = clean_val(row, 18)
+#             mon_model   = clean_val(row, 19)
+#             mon_inches  = clean_val(row, 20)
+#             mon_serial  = clean_val(row, 21)
+
+#             kb_brand    = clean_val(row, 24)
+#             kb_model    = clean_val(row, 25)
+#             kb_serial   = clean_val(row, 26)
+
+#             ms_brand    = clean_val(row, 28)
+#             ms_model    = clean_val(row, 29)
+#             ms_serial   = clean_val(row, 30)
+
+#             bag_brand   = clean_val(row, 32)
+#             bag_desc    = clean_val(row, 33)
+
+#             # ------------------------------------------------------------------
+#             # STEP B: Skip empty trailing rows (like Row 84) BEFORE database calls
+#             # ------------------------------------------------------------------
+#             if not serial_num and not any([branch_name, sector_name, dept_name, emp_code, brand, model]):
+#                 continue
+
+#             if not serial_num:
+#                 error_logs.append(f"Row {row_number}: Skipped - Serial Number is missing.")
+#                 continue
+                
+#             if not emp_code:
+#                 error_logs.append(f"Row {row_number}: Skipped - Employee Code is missing.")
+#                 continue
+
+#             if serial_num in processed_serials_in_file:
+#                 error_logs.append(f"Row {row_number}: Skipped - Duplicate Serial Number '{serial_num}' found multiple times in this file.")
+#                 continue
+            
+#             processed_serials_in_file.add(serial_num)
+
+#             # ------------------------------------------------------------------
+#             # STEP C: Database Execution inside isolated atomic block
+#             # ------------------------------------------------------------------
+#             try:
+#                 with transaction.atomic():
+#                     # 1. Database Duplicate Check
+#                     existing_base_asset = BaseAsset.objects.filter(serial_number=serial_num).first()
+#                     computer = None
+
+#                     if existing_base_asset:
+#                         if existing_base_asset.status == 'assigned':
+#                             error_logs.append(f"Row {row_number}: Skipped - Asset '{serial_num}' is already assigned to an employee.")
+#                             continue
+#                         elif existing_base_asset.status in ['maintenance', 'scrapped']:
+#                             status_display = existing_base_asset.get_status_display()
+#                             error_logs.append(f"Row {row_number}: Skipped - Asset '{serial_num}' cannot be assigned (Status: {status_display}).")
+#                             continue
+                        
+#                         try:
+#                             computer = existing_base_asset.computerasset
+#                         except ComputerAsset.DoesNotExist:
+#                             error_logs.append(f"Row {row_number}: Skipped - Serial '{serial_num}' exists under a non-computer category.")
+#                             continue
+
+#                     # 2. Safe Organization Lookups
+#                     branch = None
+#                     if branch_name:
+#                         branch = Branch.objects.filter(
+#                             Q(name_en__iexact=branch_name) | Q(name_ar__iexact=branch_name)
+#                         ).first()
+                    
+#                     if not branch:
+#                         error_logs.append(f"Row {row_number}: Skipped - Branch '{branch_name}' does not exist.")
+#                         continue
+                        
+#                     sector = None
+#                     if sector_name:
+#                         sector = Sector.objects.filter(sector_name__iexact=sector_name).first()
+                    
+#                     if not sector:
+#                         error_logs.append(f"Row {row_number}: Skipped - Sector '{sector_name}' does not exist.")
+#                         continue
+                        
+#                     department = None
+#                     if dept_name:
+#                         department = Department.objects.filter(name__iexact=dept_name).first()
+                    
+#                     if not department:
+#                         error_logs.append(f"Row {row_number}: Skipped - Department '{dept_name}' does not exist.")
+#                         continue
+
+#                     branch_struct, _ = BranchStructure.objects.get_or_create(
+#                         branch=branch,
+#                         sector=sector,
+#                         department=department
+#                     )
+
+#                     # 3. Safe Employee Lookup
+#                     employee, _ = Employee.objects.get_or_create(
+#                         employee_code=emp_code.strip(),
+#                         defaults={
+#                             'name_ar': emp_name or emp_code.strip(),
+#                             'branch_structure': branch_struct
+#                         }
+#                     )
+
+#                     # 4. Create or Update Computer Asset
+#                     if computer:
+#                         computer.brand = brand or computer.brand
+#                         computer.model_or_pn = model or computer.model_or_pn
+#                         computer.pc_type = pc_type or computer.pc_type
+#                         computer.processor = processor or computer.processor
+#                         computer.memory_ram = memory or computer.memory_ram
+#                         computer.hard_disk = hard_disk or computer.hard_disk
+
+#                         computer.monitor_brand = mon_brand
+#                         computer.monitor_model = mon_model
+#                         computer.monitor_inches = mon_inches
+#                         computer.monitor_serial = mon_serial
+
+#                         computer.keyboard_brand = kb_brand
+#                         computer.keyboard_model = kb_model
+#                         computer.keyboard_serial = kb_serial
+
+#                         computer.mouse_brand = ms_brand
+#                         computer.mouse_model = ms_model
+#                         computer.mouse_serial = ms_serial
+
+#                         computer.bag_brand = bag_brand
+#                         computer.bag_model_or_description = bag_desc
+
+#                         if not computer.created_at:
+#                             computer.created_at = timezone.now()
+
+#                         computer.save()
+#                     else:
+#                         new_asset_code = get_next_asset_code()
+#                         computer = ComputerAsset.objects.create(
+#                             asset_code=new_asset_code,
+#                             category=computer_category,
+#                             pc_type=pc_type,
+#                             serial_number=serial_num,
+#                             brand=brand or "Generic",
+#                             model_or_pn=model or "",
+#                             processor=processor,
+#                             memory_ram=memory,
+#                             hard_disk=hard_disk,
+#                             status='in_stock',
+#                             created_at=timezone.now(),
+#                             monitor_brand=mon_brand,
+#                             monitor_model=mon_model,
+#                             monitor_inches=mon_inches,
+#                             monitor_serial=mon_serial,
+#                             keyboard_brand=kb_brand,
+#                             keyboard_model=kb_model,
+#                             keyboard_serial=kb_serial,
+#                             mouse_brand=ms_brand,
+#                             mouse_model=ms_model,
+#                             mouse_serial=ms_serial,
+#                             bag_brand=bag_brand,
+#                             bag_model_or_description=bag_desc
+#                         )
+
+#                     # 5. Assign Custody
+#                     ConsumerCustody.objects.create(
+#                         asset=computer,
+#                         employee=employee,
+#                         branch_structure=None,
+#                         action_type='issue',
+#                         assignment_date=timezone.now().date(),
+#                         assigned_by=request.user if request.user.is_authenticated else None,
+#                         notes="Bulk imported and assigned via Excel"
+#                     )
+
+#                     computer.status = 'assigned'
+#                     if not computer.created_at:
+#                         computer.created_at = timezone.now()
+#                     computer.save()
+
+#                     success_logs.append(f"Row {row_number}: Successfully assigned Computer '{serial_num}' and accessories to Employee '{emp_code}'.")
+
+#             except Exception as row_error:
+#                 error_logs.append(f"Row {row_number}: Skipped due to error - {str(row_error)}")
+#                 continue
+
+#         return Response({
+#             "message": "File processing completed.",
+#             "success_count": len(success_logs),
+#             "error_count": len(error_logs),
+#             "success_logs": success_logs,
+#             "error_logs": error_logs
+#         }, status=status.HTTP_200_OK)
+
+#     except Exception as e:
+#         return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+
+
+import re
+
+# def normalize_ar_text(text, strip_al_prefix=False):
+#     """
+#     تطهير معالجة النصوص العربية بمرونة عالية:
+#     - توحيد الهمزات (أ، إ، آ -> ا)
+#     - توحيد الياء والياء اللينة (ى -> ي)
+#     - توحيد التاء المربوطة والهاء (ة -> ه)
+#     - إزالة التشكيل والمُسافات الزائدة
+#     - (اختياري) إزالة "الـ" التعريف من بداية أي كلمة في الجملة
+#     """
+#     if not text:
+#         return ""
+#     text = str(text).strip()
+
+#     # 1. إزالة التشكيل
+#     text = re.sub(r'[\u064B-\u0652]', '', text)
+
+#     # 2. توحيد الهمزات والألف
+#     text = re.sub(r'[إأآا]', 'ا', text)
+
+#     # 3. توحيد الياء والياء اللينة
+#     text = re.sub(r'[ىي]', 'ي', text)
+
+#     # 4. توحيد التاء المربوطة والهاء
+#     text = re.sub(r'[ةه]', 'ه', text)
+
+#     # 5. معالجة "الـ" التعريف على مستوى كل كلمة داخل العبارة
+#     if strip_al_prefix:
+#         words = text.split()
+#         cleaned_words = []
+#         for word in words:
+#             if word.startswith("ال") and len(word) > 3:
+#                 word = word[2:]
+#             cleaned_words.append(word)
+#         text = " ".join(cleaned_words)
+
+#     return text.lower().strip()
+
+
+# def find_matching_object(model_class, field_name, search_value):
+#     """
+#     دالة بحث ذكية تطابق الأسماء المركبة حتى لو وُجدت "الـ" التعريف في أجزاء الكلمات
+#     مثل: (سلاسل امداد ↔ سلاسل الإمداد) أو (ادارة مشتريات ↔ إدارة المشتريات).
+#     """
+#     if not search_value:
+#         return None
+
+#     raw_search = search_value.strip()
+
+#     # 1. مطابقة مباشرة بالـ ORM (Exact / iexact)
+#     obj = model_class.objects.filter(**{f"{field_name}__iexact": raw_search}).first()
+#     if obj:
+#         return obj
+
+#     # 2. مطابقة بالتطابق النصي الأساسي (بدون "الـ" Stripping)
+#     norm_search_basic = normalize_ar_text(raw_search, strip_al_prefix=False)
+#     all_records = list(model_class.objects.all())
+
+#     for rec in all_records:
+#         rec_val = getattr(rec, field_name, "")
+#         if rec_val and normalize_ar_text(rec_val, strip_al_prefix=False) == norm_search_basic:
+#             return rec
+
+#     # 3. مطابقة متقدمة بتجريد "الـ" التعريف من كل كلمات الجملة (Word-by-Word Al-Stripping)
+#     norm_search_no_al = normalize_ar_text(raw_search, strip_al_prefix=True)
+#     for rec in all_records:
+#         rec_val = getattr(rec, field_name, "")
+#         if rec_val and normalize_ar_text(rec_val, strip_al_prefix=True) == norm_search_no_al:
+#             return rec
+
+#     return None
+
+
+def normalize_ar_text(text, strip_al_prefix=False):
+    """
+    تطبيع النصوص العربية: توحيد الألف والياء والتاء المربوطة، إزالة التشكيل،
+    ومع خيار إزالة 'الـ' التعريف من بداية كل كلمة في الجملة.
+    """
+    if not text:
+        return ""
+    s = str(text).strip().lower()
+    # إزالة التشكيل وعلامات التطويل
+    s = re.sub(r'[\u064B-\u065F\u0670\u0640]', '', s)
+    # توحيد الهمزات والألف
+    s = re.sub(r'[أإآ]', 'ا', s)
+    # توحيد التاء المربوطة والهاء، والألف المقصورة والياء
+    s = s.replace('ة', 'ه').replace('ى', 'ي')
+    # توحيد المسافات
+    s = re.sub(r'\s+', ' ', s).strip()
+
+    if strip_al_prefix:
+        words = s.split(' ')
+        cleaned_words = [
+            w[2:] if (w.startswith('ال') and len(w) > 3) else w
+            for w in words
+        ]
+        s = ' '.join(cleaned_words)
+
+    return s
+
+
+def find_matching_object(model_class, field_name, search_value):
+    """
+    دالة بحث ذكية تطابق الأسماء المركبة حتى لو وُجدت "الـ" التعريف في أجزاء الكلمات
+    مثل: (سلاسل امداد ↔ سلاسل الإمداد) أو (ادارة مشتريات ↔ إدارة المشتريات).
+    """
+    if not search_value:
+        return None
+
+    raw_search = str(search_value).strip()
+
+    # 1. مطابقة مباشرة بالـ ORM (Exact / iexact)
+    obj = model_class.objects.filter(**{f"{field_name}__iexact": raw_search}).first()
+    if obj:
+        return obj
+
+    # 2. مطابقة بالتطابق النصي الأساسي (بدون "الـ" Stripping)
+    norm_search_basic = normalize_ar_text(raw_search, strip_al_prefix=False)
+    all_records = list(model_class.objects.all())
+
+    for rec in all_records:
+        rec_val = getattr(rec, field_name, "")
+        if rec_val and normalize_ar_text(rec_val, strip_al_prefix=False) == norm_search_basic:
+            return rec
+
+    # 3. مطابقة متقدمة بتجريد "الـ" التعريف من كل كلمات الجملة (Word-by-Word Al-Stripping)
+    norm_search_no_al = normalize_ar_text(raw_search, strip_al_prefix=True)
+    for rec in all_records:
+        rec_val = getattr(rec, field_name, "")
+        if rec_val and normalize_ar_text(rec_val, strip_al_prefix=True) == norm_search_no_al:
+            return rec
+
     return None
+
+# ==============================================================================
+# Full View API Implementation
+# ==============================================================================
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def import_printers_from_excel(request):
+    """
+    API view to process bulk importing and assignment of Printers from structured Excel sheet.
+    Supports per-row isolation, strict custody assignment (Employee OR Branch Layout),
+    and normalized text lookups for Branch, Sector, and Department without ORM field errors.
+    """
+    if not request.user.has_perm('custody.add_consumercustody'):
+        return Response(
+            {"error": "You do not have permission to import and assign printer custody."}, 
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    file = request.FILES.get('file')
+    if not file:
+        return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+    
+    if not (file.name.endswith('.xls') or file.name.endswith('.xlsx')):
+        return Response({"error": "Invalid file type. Please upload an Excel sheet (.xls, .xlsx)."}, status=status.HTTP_400_BAD_REQUEST)
+
+    # 1. Fetch or Create Required 'Printer' Category
+    printer_category = AssetCategory.objects.filter(name_en__iexact="Printer").first()
+    if not printer_category:
+        printer_category, _ = AssetCategory.objects.get_or_create(
+            name_en="Printer",
+            defaults={"name_ar": "طابعات", "category_type": "base_asset", "code": "PTR"}
+        )
+
+    try:
+        df = pd.read_excel(file, sheet_name=0, header=None, skiprows=4, dtype=str)
+        
+        success_logs = []
+        error_logs = []
+        processed_serials_in_file = set()
+
+        for index, row in df.iterrows():
+            row_number = index + 5  # Offsets header rows to match Excel sheet row number
+
+            # Extract raw row strings
+            branch_name = clean_val(row, 0)
+            sector_name = clean_val(row, 1)
+            dept_name   = clean_val(row, 2)
+            emp_code    = clean_val(row, 3)
+            emp_name    = clean_val(row, 4)
+
+            brand       = clean_val(row, 9)
+            model       = clean_val(row, 10)
+            serial_num  = clean_val(row, 13) or clean_val(row, 12)
+
+            # Skip trailing blank background rows
+            if not serial_num and not any([branch_name, sector_name, dept_name, emp_code, brand, model]):
+                continue
+
+            if not serial_num:
+                error_logs.append(f"Row {row_number}: Skipped - Serial Number is missing.")
+                continue
+
+            if serial_num in processed_serials_in_file:
+                error_logs.append(f"Row {row_number}: Skipped - Duplicate Serial Number '{serial_num}' found in file.")
+                continue
+            processed_serials_in_file.add(serial_num)
+
+            # Isolated Per-Row Atomic Transaction
+            try:
+                with transaction.atomic():
+                    # A. Database Asset Duplicate Check
+                    existing_base_asset = BaseAsset.objects.filter(serial_number=serial_num).first()
+                    printer = None
+
+                    if existing_base_asset:
+                        if existing_base_asset.status == 'assigned':
+                            error_logs.append(f"Row {row_number}: Skipped - Printer '{serial_num}' is already assigned.")
+                            continue
+                        elif existing_base_asset.status in ['maintenance', 'scrapped']:
+                            status_display = existing_base_asset.get_status_display()
+                            error_logs.append(f"Row {row_number}: Skipped - Printer '{serial_num}' cannot be assigned (Status: {status_display}).")
+                            continue
+                        
+                        try:
+                            printer = existing_base_asset.printerasset
+                        except PrinterAsset.DoesNotExist:
+                            error_logs.append(f"Row {row_number}: Skipped - Serial '{serial_num}' exists under a non-printer category.")
+                            continue
+
+                    # B. Normalized Organizational Structure Resolution
+                    branch_struct = None
+                    if branch_name:
+                        # 1. Search Branch safely across English (name_en) and Arabic (name_ar) fields
+                        branch = find_matching_object(Branch, 'name_ar', branch_name) or \
+                                 find_matching_object(Branch, 'name_en', branch_name)
+
+                        if not branch:
+                            error_logs.append(f"Row {row_number}: Skipped - Branch '{branch_name}' does not exist in database.")
+                            continue
+
+                        # 2. Search Sector safely via sector_name
+                        sector = None
+                        if sector_name:
+                            sector = find_matching_object(Sector, 'sector_name', sector_name)
+                            if not sector:
+                                error_logs.append(f"Row {row_number}: Skipped - Sector '{sector_name}' does not exist in database.")
+                                continue
+
+                        # 3. Search Department safely via name
+                        department = None
+                        if dept_name:
+                            department = find_matching_object(Department, 'name', dept_name)
+                            if not department:
+                                error_logs.append(f"Row {row_number}: Skipped - Department '{dept_name}' does not exist in database.")
+                                continue
+
+                        # Lookup or Create unified BranchStructure
+                        branch_struct = BranchStructure.objects.filter(
+                            branch=branch,
+                            sector=sector,
+                            department=department
+                        ).first()
+
+                        if not branch_struct:
+                            branch_struct = BranchStructure.objects.create(
+                                branch=branch,
+                                sector=sector,
+                                department=department
+                            )
+
+                    # C. Employee Resolution & Location Sync
+                    employee = None
+                    if emp_code and emp_code.strip() != '*':
+                        employee, created = Employee.objects.get_or_create(
+                            employee_code=emp_code.strip(),
+                            defaults={
+                                'name_ar': emp_name or emp_code.strip(),
+                                'branch_structure': branch_struct
+                            }
+                        )
+                        if branch_struct and employee.branch_structure != branch_struct:
+                            employee.branch_structure = branch_struct
+                            if emp_name and not employee.name_ar:
+                                employee.name_ar = emp_name
+                            employee.save()
+
+                    # D. Create or Update Printer Asset
+                    if printer:
+                        printer.brand = brand or printer.brand
+                        printer.model_or_pn = model or printer.model_or_pn
+                        printer.save()
+                    else:
+                        new_asset_code = get_next_asset_code()
+                        printer = PrinterAsset.objects.create(
+                            asset_code=new_asset_code,
+                            category=printer_category,
+                            serial_number=serial_num,
+                            brand=brand or "Generic",
+                            model_or_pn=model or "",
+                            status='in_stock',
+                            created_at=timezone.now()
+                        )
+
+                    # E. Assign Custody (Employee OR Branch Structure layout)
+                    ConsumerCustody.objects.create(
+                        asset=printer,
+                        employee=employee,
+                        branch_structure=branch_struct if not employee else None,  # Assigns directly to location layout if no employee
+                        action_type='issue',
+                        assignment_date=timezone.now().date(),
+                        assigned_by=request.user if request.user.is_authenticated else None,
+                        notes="Bulk imported and assigned via Excel"
+                    )
+
+                    printer.status = 'assigned'
+                    printer.save()
+
+                    target_str = f"Employee '{emp_code}'" if employee else f"Branch Layout '{branch_name}'"
+                    success_logs.append(f"Row {row_number}: Successfully assigned Printer '{serial_num}' to {target_str}.")
+
+            except Exception as row_error:
+                error_logs.append(f"Row {row_number}: Skipped due to error - {str(row_error)}")
+                continue
+
+        return Response({
+            "message": "File processing completed.",
+            "success_count": len(success_logs),
+            "error_count": len(error_logs),
+            "success_logs": success_logs,
+            "error_logs": error_logs
+        }, status=status.HTTP_200_OK)
+
+    except Exception as e:
+        return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def complete_repair(request):
+    """
+    API view to complete asset repair:
+    - Sets BaseAsset.status directly to 'assigned'.
+    - Closes active 'maintenance' custody trace by filling return_date.
+    - Creates a NEW ConsumerCustody log with action_type='issue'.
+    - Ensures mutual exclusivity between employee and branch_structure.
+    """
+    serial = request.data.get('serial_number') or request.data.get('old_serial_number') or request.data.get('asset_code')
+    emp_code = request.data.get('employee_code')
+    structure_id = request.data.get('branch_structure_id') or request.data.get('structure_id')
+    user_notes = request.data.get('notes', 'repaired and ready to work')
+    it_technician = request.user if request.user.is_authenticated else None
+
+    if not serial:
+        return Response({"error": "serial_number is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            # 1. Fetch asset by serial_number or asset_code
+            asset = BaseAsset.objects.filter(serial_number=serial).first() or BaseAsset.objects.filter(asset_code=serial).first()
+            if not asset:
+                return Response({"error": f"Asset '{serial}' not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            current_date = timezone.now().date()
+
+            # 2. Close active maintenance trace if present
+            active_maintenance = asset.custody_history.filter(
+                action_type='maintenance',
+                return_date__isnull=True
+            ).first()
+
+            if active_maintenance:
+                active_maintenance.return_date = current_date
+                active_maintenance.notes = f"Closed repair on {current_date}: {user_notes}"
+                active_maintenance.save()
+
+            # 3. Resolve Employee and Branch Structure target
+            employee_obj = None
+            if emp_code:
+                employee_obj = Employee.objects.filter(employee_code=emp_code).first()
+            elif active_maintenance and active_maintenance.employee:
+                employee_obj = active_maintenance.employee
+
+            structure_obj = None
+            # 🌟 Exclusive assignment rule: Assign to Employee OR Branch Structure, never both!
+            if not employee_obj:
+                if structure_id:
+                    structure_obj = BranchStructure.objects.filter(pk=structure_id).first()
+                elif active_maintenance and active_maintenance.branch_structure:
+                    structure_obj = active_maintenance.branch_structure
+
+            # 4. Validation Check
+            if not employee_obj and not structure_obj:
+                return Response(
+                    {"error": "You must assign this asset to an Employee or a Branch Structure."}, 
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            # 5. Create new ConsumerCustody entry with action_type='issue'
+            ConsumerCustody.objects.create(
+                asset=asset,
+                employee=employee_obj,
+                branch_structure=structure_obj,
+                action_type='issue',
+                assignment_date=current_date,
+                assigned_by=it_technician,
+                reason="Repair Completed",
+                notes=user_notes
+            )
+
+            # 6. Update BaseAsset status to 'assigned'
+            asset.status = 'assigned'
+            asset.save()
+
+        return Response({
+            "message": f"Asset {serial} status updated to assigned successfully.",
+            "status": asset.status
+        }, status=status.HTTP_200_OK)
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    
+
+
+from django.db import transaction
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework import status
+from .models import BaseAsset
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def update_asset_maintenance_status(request, asset_code):
+    """
+    Transitions asset status:
+    - 'maintenance' -> BaseAsset status: 'maintenance', Custody action: 'maintenance'
+    - 'Repaired and ready to recieve' -> BaseAsset status: 'Repaired and ready to recieve', Custody action: 'Repaired and ready to recieve'
+    - 'confirm_receipt' (or 'ready_to_assign') -> BaseAsset status: 'assigned', Custody action: 'received' (تم الاستلام)
+    """
+    target_action = request.data.get('action') # 'maintenance', 'Repaired and ready to recieve', or 'ready_to_assign' / 'confirm_receipt'
+    notes = request.data.get('notes', '')
+
+    if target_action not in ['maintenance', 'Repaired and ready to recieve', 'ready_to_assign', 'confirm_receipt']:
+        return Response({'error': 'Invalid action parameter.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            asset = BaseAsset.objects.get(asset_code=asset_code)
+            
+            # Fetch last custody to maintain employee / structure relationship
+            last_custody = ConsumerCustody.objects.filter(asset=asset).order_by('-created_at').first()
+
+            if target_action == 'maintenance':
+                asset.status = 'maintenance'
+                action_choice = 'maintenance'
+            elif target_action == 'Repaired and ready to recieve':
+                asset.status = 'Repaired and ready to recieve'
+                action_choice = 'Repaired and ready to recieve'
+            elif target_action in ['ready_to_assign', 'confirm_receipt']:
+                asset.status = 'assigned'  # 👈 Set directly back to assigned
+                action_choice = 'received' # 👈 Will render as 'تم الاستلام' in Arabic
+
+            asset.save()
+
+            # Create audit history log entry
+            ConsumerCustody.objects.create(
+                asset=asset,
+                employee=last_custody.employee if last_custody else None,
+                branch_structure=last_custody.branch_structure if last_custody else None,
+                action_type=action_choice,
+                assignment_date=timezone.now(),
+                notes=notes,
+                assigned_by=request.user
+            )
+
+        return Response(
+            {"message": f"Asset status successfully updated to '{asset.status}'."}, 
+            status=status.HTTP_200_OK
+        )
+
+    except BaseAsset.DoesNotExist:
+        return Response({'error': 'Asset not found.'}, status=status.HTTP_404_NOT_FOUND)
+    except Exception as e:
+        return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    """
+    Transitions asset status between maintenance, repaired & ready, or in_stock/assigned,
+    and logs a new ConsumerCustody entry with required assignment_date.
+    """
+    target_action = request.data.get('action') # 'maintenance', 'Repaired and ready to recieve', or 'ready_to_assign'
+    notes = request.data.get('notes', '')
+
+    if target_action not in ['maintenance', 'Repaired and ready to recieve', 'ready_to_assign']:
+        return Response({'error': 'Invalid action parameter.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            asset = BaseAsset.objects.get(asset_code=asset_code)
+            
+            # 1. Fetch latest custody record to retain employee/structure mapping if exists
+            last_custody = ConsumerCustody.objects.filter(asset=asset).order_by('-created_at').first()
+
+            if target_action == 'maintenance':
+                asset.status = 'maintenance'
+                action_choice = 'maintenance'
+            elif target_action == 'Repaired and ready to recieve':
+                asset.status = 'Repaired and ready to recieve'
+                action_choice = 'Repaired and ready to recieve'
+            elif target_action == 'ready_to_assign':
+                asset.status = 'in_stock'
+                action_choice = 'return'
+
+            asset.save()
+
+            # 2. Log entry in ConsumerCustody with assignment_date explicitly set
+            ConsumerCustody.objects.create(
+                asset=asset,
+                employee=last_custody.employee if last_custody else None,
+                branch_structure=last_custody.branch_structure if last_custody else None,
+                action_type=action_choice,
+                assignment_date=timezone.now(),  # 👈 Fixed: Explicitly populate required field
+                notes=notes,
+                assigned_by=request.user
+            )
+
+        return Response(
+            {"message": f"Asset status successfully updated to '{asset.status}'."}, 
+            status=status.HTTP_200_OK
+        )
+
+    except BaseAsset.DoesNotExist:
+        return Response({'error': 'Asset not found.'}, status=status.HTTP_404_NOT_FOUND)
+    except Exception as e:
+        return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+
+
+
+from datetime import datetime
+import pandas as pd
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+# Import your models accordingly
+# from your_app.models import (
+#     AssetCategory, BaseAsset, ComputerAsset, ConsumerCustody,
+#     Branch, Sector, Department, BranchStructure, Employee
+# )
+
+def clean_val(row, col_idx):
+    """Safely extracts, cleans, and converts cell values to string or None."""
+    if col_idx >= len(row):
+        return None
+    val = row[col_idx]
+    if pd.isna(val) or val is None:
+        return None
+    val_str = str(val).strip()
+    return val_str if val_str and val_str.lower() != 'nan' else None
+
+def parse_date(date_val):
+    """Parses Excel timestamp or string date to Python date object."""
+    if not date_val:
+        return None
+    try:
+        dt = pd.to_datetime(date_val)
+        if pd.isna(dt):
+            return None
+        return dt.date()
+    except Exception:
+        return None
+
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def import_computers_from_excel(request):
     """
     API view to process bulk importing and assignment of Computers from structured Excel sheet.
-    Handles positional extractions, organizational lookups safely, and skips blank trailing rows.
+    Requires emp_code for every row; skips row and logs error if missing.
+    Continues when receipt_date is empty and stores assignment_date as None (displayed as '-' on frontend).
     """
     if not request.user.has_perm('custody.add_consumercustody'):
         return Response(
-            {"error": "You do not have permission to import and assign computer custody."}, 
+            {"error": "You do not have permission to import and assign computer custody."},
             status=status.HTTP_403_FORBIDDEN
         )
 
     file = request.FILES.get('file')
-    
+
     # 1. Validate File Upload
     if not file:
         return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
-    
+
     if not (file.name.endswith('.xls') or file.name.endswith('.xlsx')):
         return Response({"error": "Invalid file type. Please upload an Excel sheet (.xls, .xlsx)."}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2153,9 +3330,9 @@ def import_computers_from_excel(request):
         )
 
     try:
-        # Read file with dtype=str to preserve exact codes and leading zeros
+        # Read file skipping 4 header rows according to structure (data starts at Excel row 5 / index 4)
         df = pd.read_excel(file, sheet_name=0, header=None, skiprows=4, dtype=str)
-        
+
         success_logs = []
         error_logs = []
         processed_serials_in_file = set()
@@ -2164,43 +3341,46 @@ def import_computers_from_excel(request):
             row_number = index + 5  # Offsets skipped headers and zero-based index
 
             # ------------------------------------------------------------------
-            # STEP A: Extract raw row strings BEFORE touching database or transactions
+            # STEP A: Extract raw row strings based on exact Excel column layout
             # ------------------------------------------------------------------
-            branch_name = clean_val(row, 0)
-            sector_name = clean_val(row, 1)
-            dept_name   = clean_val(row, 2)
-            emp_code    = clean_val(row, 3)
-            emp_name    = clean_val(row, 4)
+            branch_name = clean_val(row, 0)   # Col A: Branch
+            sector_name = clean_val(row, 1)   # Col B: Sector
+            dept_name   = clean_val(row, 2)   # Col C: Dept.
+            emp_code    = clean_val(row, 3)   # Col D: Code
+            emp_name    = clean_val(row, 4)   # Col E: Name
 
-            laptop_flag  = clean_val(row, 7)
-            desktop_flag = clean_val(row, 9)
-            pc_type = "Laptop" if laptop_flag else "Desktop"
+            laptop_flag  = clean_val(row, 6)  # Col G: Laptop
+            desktop_flag = clean_val(row, 8)  # Col I: Desktop
+            pc_type = "Laptop" if laptop_flag else ("Desktop" if desktop_flag else "Laptop")
 
-            brand       = clean_val(row, 11)
-            model       = clean_val(row, 12)
-            serial_num  = clean_val(row, 13)
-            processor   = clean_val(row, 14)
-            memory      = clean_val(row, 15)
-            hard_disk   = clean_val(row, 16)
+            brand            = clean_val(row, 10)             # Col K: Brand
+            model            = clean_val(row, 11)             # Col L: Model / PN
+            raw_receipt_date = clean_val(row, 13)             # Col N: Receipt Date -> assignment_date
+            receipt_date     = parse_date(raw_receipt_date) if raw_receipt_date else None
+            serial_num       = clean_val(row, 14)             # Col O: Serial Number
+            processor        = clean_val(row, 15)             # Col P: Processor
+            memory           = clean_val(row, 16)             # Col Q: Memory
+            hard_disk        = clean_val(row, 17)             # Col R: Hard Disk
 
-            mon_brand   = clean_val(row, 18)
-            mon_model   = clean_val(row, 19)
-            mon_inches  = clean_val(row, 20)
-            mon_serial  = clean_val(row, 21)
+            mon_brand   = clean_val(row, 19)                  # Col T: Screen Brand
+            mon_model   = clean_val(row, 20)                  # Col U: Screen Model / PN
+            mon_inches  = clean_val(row, 21)                  # Col V: Screen Inches
+            mon_serial  = clean_val(row, 22)                  # Col W: Screen SN
 
-            kb_brand    = clean_val(row, 24)
-            kb_model    = clean_val(row, 25)
-            kb_serial   = clean_val(row, 26)
+            kb_brand    = clean_val(row, 25)                  # Col Z: Keyboard Brand
+            kb_model    = clean_val(row, 26)                  # Col AA: Keyboard Model / PN
+            kb_serial   = clean_val(row, 27)                  # Col AB: Keyboard SN
 
-            ms_brand    = clean_val(row, 28)
-            ms_model    = clean_val(row, 29)
-            ms_serial   = clean_val(row, 30)
+            ms_brand    = clean_val(row, 29)                  # Col AD: Mouse Brand
+            ms_model    = clean_val(row, 30)                  # Col AE: Mouse Model / PN
+            ms_serial   = clean_val(row, 31)                  # Col AF: Mouse SN
 
-            bag_brand   = clean_val(row, 32)
-            bag_desc    = clean_val(row, 33)
+            bag_brand          = clean_val(row, 33)           # Col AH: Carry Case Brand
+            bag_desc           = clean_val(row, 34)           # Col AI: Carry Case Model / PN
+            accessories_others = clean_val(row, 36)           # Col AK: Accessories / Others
 
             # ------------------------------------------------------------------
-            # STEP B: Skip empty trailing rows (like Row 84) BEFORE database calls
+            # STEP B: Skip empty trailing rows & validate required fields
             # ------------------------------------------------------------------
             if not serial_num and not any([branch_name, sector_name, dept_name, emp_code, brand, model]):
                 continue
@@ -2208,15 +3388,15 @@ def import_computers_from_excel(request):
             if not serial_num:
                 error_logs.append(f"Row {row_number}: Skipped - Serial Number is missing.")
                 continue
-                
-            if not emp_code:
-                error_logs.append(f"Row {row_number}: Skipped - Employee Code is missing.")
+
+            if not emp_code or not str(emp_code).strip():
+                error_logs.append(f"Row {row_number}: Skipped - no emp_code.")
                 continue
 
             if serial_num in processed_serials_in_file:
                 error_logs.append(f"Row {row_number}: Skipped - Duplicate Serial Number '{serial_num}' found multiple times in this file.")
                 continue
-            
+
             processed_serials_in_file.add(serial_num)
 
             # ------------------------------------------------------------------
@@ -2236,36 +3416,28 @@ def import_computers_from_excel(request):
                             status_display = existing_base_asset.get_status_display()
                             error_logs.append(f"Row {row_number}: Skipped - Asset '{serial_num}' cannot be assigned (Status: {status_display}).")
                             continue
-                        
+
                         try:
                             computer = existing_base_asset.computerasset
                         except ComputerAsset.DoesNotExist:
                             error_logs.append(f"Row {row_number}: Skipped - Serial '{serial_num}' exists under a non-computer category.")
                             continue
 
-                    # 2. Safe Organization Lookups
-                    branch = None
-                    if branch_name:
-                        branch = Branch.objects.filter(
-                            Q(name_en__iexact=branch_name) | Q(name_ar__iexact=branch_name)
-                        ).first()
-                    
+                    # 2. Smart Organization Lookups using find_matching_object
+                    branch = (
+                        find_matching_object(Branch, "name_ar", branch_name)
+                        or find_matching_object(Branch, "name_en", branch_name)
+                    )
                     if not branch:
                         error_logs.append(f"Row {row_number}: Skipped - Branch '{branch_name}' does not exist.")
                         continue
-                        
-                    sector = None
-                    if sector_name:
-                        sector = Sector.objects.filter(sector_name__iexact=sector_name).first()
-                    
+
+                    sector = find_matching_object(Sector, "sector_name", sector_name)
                     if not sector:
                         error_logs.append(f"Row {row_number}: Skipped - Sector '{sector_name}' does not exist.")
                         continue
-                        
-                    department = None
-                    if dept_name:
-                        department = Department.objects.filter(name__iexact=dept_name).first()
-                    
+
+                    department = find_matching_object(Department, "name", dept_name)
                     if not department:
                         error_logs.append(f"Row {row_number}: Skipped - Department '{dept_name}' does not exist.")
                         continue
@@ -2276,11 +3448,12 @@ def import_computers_from_excel(request):
                         department=department
                     )
 
-                    # 3. Safe Employee Lookup
+                    # 3. Employee Lookup (emp_code is guaranteed to exist)
+                    lookup_code = str(emp_code).strip()
                     employee, _ = Employee.objects.get_or_create(
-                        employee_code=emp_code.strip(),
+                        employee_code=lookup_code,
                         defaults={
-                            'name_ar': emp_name or emp_code.strip(),
+                            'name_ar': emp_name or lookup_code,
                             'branch_structure': branch_struct
                         }
                     )
@@ -2309,6 +3482,7 @@ def import_computers_from_excel(request):
 
                         computer.bag_brand = bag_brand
                         computer.bag_model_or_description = bag_desc
+                        computer.accessories_others = accessories_others
 
                         if not computer.created_at:
                             computer.created_at = timezone.now()
@@ -2339,16 +3513,19 @@ def import_computers_from_excel(request):
                             mouse_model=ms_model,
                             mouse_serial=ms_serial,
                             bag_brand=bag_brand,
-                            bag_model_or_description=bag_desc
+                            bag_model_or_description=bag_desc,
+                            accessories_others=accessories_others
                         )
 
-                    # 5. Assign Custody
+                    # 5. Assign Custody to Employee (if receipt_date is empty, keep assignment_date=None)
+                    assign_date = receipt_date if receipt_date else None
+
                     ConsumerCustody.objects.create(
                         asset=computer,
                         employee=employee,
                         branch_structure=None,
                         action_type='issue',
-                        assignment_date=timezone.now().date(),
+                        assignment_date=assign_date,
                         assigned_by=request.user if request.user.is_authenticated else None,
                         notes="Bulk imported and assigned via Excel"
                     )
@@ -2358,197 +3535,10 @@ def import_computers_from_excel(request):
                         computer.created_at = timezone.now()
                     computer.save()
 
-                    success_logs.append(f"Row {row_number}: Successfully assigned Computer '{serial_num}' and accessories to Employee '{emp_code}'.")
-
-            except Exception as row_error:
-                error_logs.append(f"Row {row_number}: Skipped due to error - {str(row_error)}")
-                continue
-
-        return Response({
-            "message": "File processing completed.",
-            "success_count": len(success_logs),
-            "error_count": len(error_logs),
-            "success_logs": success_logs,
-            "error_logs": error_logs
-        }, status=status.HTTP_200_OK)
-
-    except Exception as e:
-        return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
-
-
-@api_view(['POST'])
-@permission_classes([IsAuthenticated])
-def import_printers_from_excel(request):
-    """
-    API view to process bulk importing and assignment of Printers from structured Excel sheet.
-    Enforces strict model validation: assigns custody to either Employee OR BranchStructure layout.
-    Skips row if specified Sector or Department does not exist in DB.
-    """
-    if not request.user.has_perm('custody.add_consumercustody'):
-        return Response(
-            {"error": "You do not have permission to import and assign printer custody."}, 
-            status=status.HTTP_403_FORBIDDEN
-        )
-
-    file = request.FILES.get('file')
-    if not file:
-        return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
-    
-    if not (file.name.endswith('.xls') or file.name.endswith('.xlsx')):
-        return Response({"error": "Invalid file type. Please upload an Excel sheet (.xls, .xlsx)."}, status=status.HTTP_400_BAD_REQUEST)
-
-    printer_category = AssetCategory.objects.filter(name_en__iexact="Printer").first()
-    if not printer_category:
-        printer_category, _ = AssetCategory.objects.get_or_create(
-            name_en="Printer",
-            defaults={"name_ar": "طابعات", "category_type": "base_asset", "code": "PTR"}
-        )
-
-    try:
-        df = pd.read_excel(file, sheet_name=0, header=None, skiprows=4, dtype=str)
-        
-        success_logs = []
-        error_logs = []
-        processed_serials_in_file = set()
-
-        for index, row in df.iterrows():
-            row_number = index + 5
-
-            branch_name = clean_val(row, 0)
-            sector_name = clean_val(row, 1)
-            dept_name   = clean_val(row, 2)
-            emp_code    = clean_val(row, 3)
-            emp_name    = clean_val(row, 4)
-
-            brand       = clean_val(row, 9)
-            model       = clean_val(row, 10)
-            serial_num  = clean_val(row, 13) or clean_val(row, 12)
-
-            # Skip trailing blank rows
-            if not serial_num and not any([branch_name, sector_name, dept_name, emp_code, brand, model]):
-                continue
-
-            if not serial_num:
-                error_logs.append(f"Row {row_number}: Skipped - Serial Number is missing.")
-                continue
-
-            if serial_num in processed_serials_in_file:
-                error_logs.append(f"Row {row_number}: Skipped - Duplicate Serial Number '{serial_num}' found in file.")
-                continue
-            processed_serials_in_file.add(serial_num)
-
-            try:
-                with transaction.atomic():
-                    # 1. Database Asset Duplicate Check
-                    existing_base_asset = BaseAsset.objects.filter(serial_number=serial_num).first()
-                    printer = None
-
-                    if existing_base_asset:
-                        if existing_base_asset.status == 'assigned':
-                            error_logs.append(f"Row {row_number}: Skipped - Printer '{serial_num}' is already assigned.")
-                            continue
-                        elif existing_base_asset.status in ['maintenance', 'scrapped']:
-                            status_display = existing_base_asset.get_status_display()
-                            error_logs.append(f"Row {row_number}: Skipped - Printer '{serial_num}' cannot be assigned (Status: {status_display}).")
-                            continue
-                        
-                        try:
-                            printer = existing_base_asset.printerasset
-                        except PrinterAsset.DoesNotExist:
-                            error_logs.append(f"Row {row_number}: Skipped - Serial '{serial_num}' exists under a non-printer category.")
-                            continue
-
-                    # 2. Strict Organizational Lookups for Employee Location
-                    branch_struct = None
-                    if branch_name:
-                        clean_b = branch_name.strip()
-                        branch = Branch.objects.filter(
-                            Q(name_en__iexact=clean_b) | Q(name_ar__iexact=clean_b) | Q(name_en__icontains=clean_b)
-                        ).first()
-
-                        if not branch:
-                            error_logs.append(f"Row {row_number}: Skipped - Branch '{branch_name}' does not exist in database.")
-                            continue
-
-                        sector = None
-                        if sector_name:
-                            sector = Sector.objects.filter(sector_name__iexact=sector_name.strip()).first()
-                            if not sector:
-                                error_logs.append(f"Row {row_number}: Skipped - Sector '{sector_name}' does not exist in database.")
-                                continue
-
-                        department = None
-                        if dept_name:
-                            department = Department.objects.filter(name__iexact=dept_name.strip()).first()
-                            if not department:
-                                error_logs.append(f"Row {row_number}: Skipped - Department '{dept_name}' does not exist in database.")
-                                continue
-
-                        # Explicit lookup filtering prevents MultipleObjectsReturned
-                        branch_struct = BranchStructure.objects.filter(
-                            branch=branch,
-                            sector=sector,
-                            department=department
-                        ).first()
-
-                        if not branch_struct:
-                            branch_struct = BranchStructure.objects.create(
-                                branch=branch,
-                                sector=sector,
-                                department=department
-                            )
-
-                    # 3. Employee Resolution & Location Assignment
-                    employee = None
-                    if emp_code and emp_code.strip() != '*':
-                        employee, created = Employee.objects.get_or_create(
-                            employee_code=emp_code.strip(),
-                            defaults={
-                                'name_ar': emp_name or emp_code.strip(),
-                                'branch_structure': branch_struct
-                            }
-                        )
-                        if branch_struct and employee.branch_structure != branch_struct:
-                            employee.branch_structure = branch_struct
-                            if emp_name and not employee.name_ar:
-                                employee.name_ar = emp_name
-                            employee.save()
-
-                    # 4. Create or Update Printer Asset
-                    if printer:
-                        printer.brand = brand or printer.brand
-                        printer.model_or_pn = model or printer.model_or_pn
-                        printer.save()
-                    else:
-                        new_asset_code = get_next_asset_code()
-                        printer = PrinterAsset.objects.create(
-                            asset_code=new_asset_code,
-                            category=printer_category,
-                            serial_number=serial_num,
-                            brand=brand or "Generic",
-                            model_or_pn=model or "",
-                            status='in_stock',
-                            created_at=timezone.now()
-                        )
-
-                    # 5. Assign Custody (Employee OR Branch Structure, NEVER BOTH)
-                    ConsumerCustody.objects.create(
-                        asset=printer,
-                        employee=employee,
-                        branch_structure=branch_struct if not employee else None,  # 🌟 Key Fix
-                        action_type='issue',
-                        assignment_date=timezone.now().date(),
-                        assigned_by=request.user if request.user.is_authenticated else None,
-                        notes="Bulk imported and assigned via Excel"
+                    date_display = assign_date if assign_date else "-"
+                    success_logs.append(
+                        f"Row {row_number}: Successfully assigned Computer '{serial_num}' to Employee '{employee.employee_code}' (Date: {date_display})."
                     )
-
-                    printer.status = 'assigned'
-                    printer.save()
-
-                    target_str = f"Employee '{emp_code}'" if employee else f"Branch Layout '{branch_name}'"
-                    success_logs.append(f"Row {row_number}: Successfully assigned Printer '{serial_num}' to {target_str}.")
 
             except Exception as row_error:
                 error_logs.append(f"Row {row_number}: Skipped due to error - {str(row_error)}")
