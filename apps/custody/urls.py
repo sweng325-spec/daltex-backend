@@ -4,6 +4,7 @@ from . import views
 urlpatterns = [
     # Master Employee Records
     path('employees/', views.unique_employee_list, name='unique-employee-list'),
+    path('employees/import-excel/', views.import_employees_from_excel, name='import-employees-excel'),
     path('employees/add/', views.add_new_employee, name='add-new-employee'),
     path('employees/<str:employee_code>/', views.get_employee_by_code, name='get-employee-by-code'),
     path('employees/delete/<str:employee_code>/', views.delete_employee, name='delete-employee'),
@@ -49,5 +50,6 @@ urlpatterns = [
         views.update_asset_maintenance_status, 
         name='update_asset_maintenance_status'
     ),
+
 
 ]

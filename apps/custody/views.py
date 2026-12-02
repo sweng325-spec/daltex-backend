@@ -3554,3 +3554,225 @@ def import_computers_from_excel(request):
 
     except Exception as e:
         return Response({"error": f"Failed to process file: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+import re
+import pandas as pd
+from django.db import transaction
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.organization.models import Branch, Sector, Department, BranchStructure
+from apps.custody.models import Employee
+
+
+def _normalize_header(name):
+    if name is None or pd.isna(name):
+        return ""
+    s = str(name).strip().lower()
+    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return s
+
+
+def _find_column(columns_map, aliases):
+    """Finds the actual DataFrame column name by matching normalized header spelling."""
+    for alias in aliases:
+        norm_alias = _normalize_header(alias)
+        if norm_alias in columns_map:
+            return columns_map[norm_alias]
+    for norm_col, orig_col in columns_map.items():
+        for alias in aliases:
+            norm_alias = _normalize_header(alias)
+            if norm_alias and (norm_col == norm_alias or norm_col.startswith(norm_alias + "_") or norm_col.endswith("_" + norm_alias)):
+                return orig_col
+    return None
+
+
+def _cell_str(val):
+    if val is None or pd.isna(val):
+        return None
+    if isinstance(val, float) and val.is_integer():
+        val = int(val)
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s if s and s.lower() != "nan" else None
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def import_employees_from_excel(request):
+    """
+    Bulk-import multiple employees from an Excel file using header spelling
+    (not fixed column index numbers). Requires employee_code, name_ar, branch,
+    sector, and department. Ignores date columns.
+    """
+    if not request.user.has_perm("custody.add_employee"):
+        return Response(
+            {"error": "You do not have permission to register employees."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    file = request.FILES.get("file")
+    if not file:
+        return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not (file.name.lower().endswith(".xlsx") or file.name.lower().endswith(".xls")):
+        return Response(
+            {"error": "Invalid file type. Please upload an Excel file (.xlsx or .xls)."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        df = pd.read_excel(file, sheet_name=0, dtype=str)
+        if df.empty:
+            return Response({"error": "The uploaded Excel sheet has no rows."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Map normalized header spelling -> original column header (ignores unnamed/empty headers)
+        columns_map = {}
+        for col in df.columns:
+            norm = _normalize_header(col)
+            if norm and not norm.startswith("unnamed"):
+                columns_map[norm] = col
+
+        col_code = _find_column(columns_map, ["employee_code", "emp_code", "employee_id", "code"])
+        col_name_ar = _find_column(columns_map, ["name_ar", "arabic_name", "employee_name_ar", "name"])
+        col_name_en = _find_column(columns_map, ["name_en", "english_name", "employee_name_en"])
+        col_email = _find_column(columns_map, ["email", "email_address", "mail"])
+        col_branch = _find_column(columns_map, ["branch", "branch_name", "location"])
+        col_sector = _find_column(columns_map, ["sector", "sector_name"])
+        col_dept = _find_column(columns_map, ["department", "dept", "department_name"])
+
+        missing_headers = [
+            label
+            for label, found in [
+                ("employee_code", col_code),
+                ("name_ar", col_name_ar),
+                ("branch", col_branch),
+                ("sector", col_sector),
+                ("department", col_dept),
+            ]
+            if not found
+        ]
+        if missing_headers:
+            return Response(
+                {"error": f"Missing required column header(s): {', '.join(missing_headers)}."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        success_logs = []
+        error_logs = []
+        seen_codes = set()
+
+        for idx, row in df.iterrows():
+            row_num = idx + 2  # +1 for 0-index, +1 for header row
+
+            emp_code = _cell_str(row[col_code])
+            name_ar = _cell_str(row[col_name_ar])
+            branch_val = _cell_str(row[col_branch])
+            sector_val = _cell_str(row[col_sector])
+            dept_val = _cell_str(row[col_dept])
+
+            name_en = _cell_str(row[col_name_en]) if col_name_en else ""
+            email = _cell_str(row[col_email]) if col_email else None
+
+            # Skip completely empty rows
+            if not any([emp_code, name_ar, branch_val, sector_val, dept_val, name_en, email]):
+                continue
+
+            # Validate all 5 required fields
+            missing_fields = [
+                field
+                for field, val in [
+                    ("employee_code", emp_code),
+                    ("name_ar", name_ar),
+                    ("branch", branch_val),
+                    ("sector", sector_val),
+                    ("department", dept_val),
+                ]
+                if not val
+            ]
+            if missing_fields:
+                error_logs.append(
+                    f"Row {row_num}: Skipped - Missing required field(s): {', '.join(missing_fields)}."
+                )
+                continue
+
+            if emp_code in seen_codes:
+                error_logs.append(
+                    f"Row {row_num}: Skipped - Duplicate employee_code '{emp_code}' in file."
+                )
+                continue
+            seen_codes.add(emp_code)
+
+            try:
+                with transaction.atomic():
+                    if Employee.objects.filter(employee_code=emp_code).exists():
+                        error_logs.append(
+                            f"Row {row_num}: Skipped - Employee with code '{emp_code}' already exists."
+                        )
+                        continue
+
+                    branch = (
+                        find_matching_object(Branch, "name_en", branch_val)
+                        or find_matching_object(Branch, "name_ar", branch_val)
+                    )
+                    if not branch:
+                        error_logs.append(
+                            f"Row {row_num}: Skipped - Branch '{branch_val}' not found."
+                        )
+                        continue
+
+                    sector = find_matching_object(Sector, "sector_name", sector_val)
+                    if not sector:
+                        error_logs.append(
+                            f"Row {row_num}: Skipped - Sector '{sector_val}' not found."
+                        )
+                        continue
+
+                    department = find_matching_object(Department, "name", dept_val)
+                    if not department:
+                        error_logs.append(
+                            f"Row {row_num}: Skipped - Department '{dept_val}' not found."
+                        )
+                        continue
+
+                    structure_obj, _ = BranchStructure.objects.get_or_create(
+                        branch=branch,
+                        sector=sector,
+                        department=department,
+                    )
+
+                    Employee.objects.create(
+                        employee_code=emp_code,
+                        name_ar=name_ar,
+                        name_en=name_en or "",
+                        email=email,
+                        branch_structure=structure_obj,
+                    )
+
+                    success_logs.append(
+                        f"Row {row_num}: Added employee '{emp_code}' ({name_ar})."
+                    )
+
+            except Exception as row_err:
+                error_logs.append(f"Row {row_num}: Skipped due to error - {str(row_err)}")
+
+        return Response(
+            {
+                "message": "Employee import completed.",
+                "success_count": len(success_logs),
+                "error_count": len(error_logs),
+                "success_logs": success_logs,
+                "error_logs": error_logs,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    except Exception as e:
+        return Response(
+            {"error": f"Failed to process file: {str(e)}"},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
