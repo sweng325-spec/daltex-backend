@@ -29,6 +29,7 @@ class AssetCategory(models.Model):
     CATEGORY_TYPE_CHOICES = [
         ('accessory', 'Accessory (Cables, Mice, Keyboard, etc.)'),
         ('base_asset', 'Base Asset (Computers, Monitors, Printers, etc.)'),
+        ('network_asset', 'Network Asset (Switches, Routers, Access Points, etc.)'),
         ('spare_parts', 'Spare Parts (Replacement Components, etc.)'),
     ]
     

@@ -25,6 +25,7 @@ urlpatterns = [
     # 5️⃣ Categories CRUD Operations
     path('categories/all/', views.get_all_categories, name='get_all_categories'),
     path('categories/spare-parts/', views.get_spare_parts_categories, name='get_spare_parts_categories'),
+    path("categories/network-assets/", views.get_network_asset_categories),
     path('categories/base-assets/', views.get_base_asset_categories, name='get-base-asset-categories'),
     path('categories/accessories/', views.get_accessory_categories, name='get-accessory-categories'),
     path('categories/add/', views.post_new_category, name='post-new-category'),

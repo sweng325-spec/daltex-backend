@@ -264,8 +264,6 @@ def get_in_stock_assets_by_category(request):
         )
 
     raw_val = category_param.strip().lower()
-    
-    # Strip trailing 's' if passed in plural (e.g., 'printers' -> 'printer')
     clean_val = raw_val[:-1] if raw_val.endswith('s') and len(raw_val) > 3 else raw_val
 
     try:
@@ -291,6 +289,7 @@ def get_in_stock_assets_by_category(request):
                     "id": cat.id if cat else None,
                     "name_en": getattr(cat, 'name_en', None) if cat else None,
                     "name_ar": getattr(cat, 'name_ar', None) if cat else None,
+                    "category_type": getattr(cat, 'category_type', None) if cat else None,
                 }
             })
 

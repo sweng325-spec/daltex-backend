@@ -1,6 +1,13 @@
 from rest_framework import serializers
 from .models import BaseAsset, ComputerAsset, PrinterAsset, TabletAsset, MonitorAsset
-
+from .models import (
+    BaseAsset,
+    ComputerAsset,
+    PrinterAsset,
+    TabletAsset,
+    MonitorAsset,
+    NetworkDeviceAsset,
+)
 
 # 1️⃣ الـ Serializers الخاصة بالموديلات المورثة (Polymorphic Specs)
 class ComputerSerializer(serializers.ModelSerializer):
@@ -149,4 +156,13 @@ class BaseAssetFlatSerializer(serializers.ModelSerializer):
             return TabletSerializer(obj.tabletasset).data
         elif hasattr(obj, 'monitorasset'):
             return MonitorSerializer(obj.monitorasset).data
+        elif hasattr(obj, 'networkdeviceasset'):
+            return NetworkDeviceSerializer(obj.networkdeviceasset).data
         return None
+    
+class NetworkDeviceSerializer(serializers.ModelSerializer):
+    category_name = serializers.CharField(source='category.name_en', read_only=True)
+
+    class Meta:
+        model = NetworkDeviceAsset
+        fields = '__all__'

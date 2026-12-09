@@ -6,14 +6,23 @@ from django.db.models import ProtectedError
 
 from rest_framework.permissions import IsAuthenticated
 
-from .models import BaseAsset, ComputerAsset, PrinterAsset, TabletAsset, MonitorAsset, AssetCategory
+from .models import (
+    BaseAsset,
+    ComputerAsset,
+    PrinterAsset,
+    TabletAsset,
+    MonitorAsset,
+    NetworkDeviceAsset,
+    AssetCategory,
+)
 from .serializers import (
-    BaseAssetSerializer, 
+    BaseAssetSerializer,
     BaseAssetFlatSerializer,
-    ComputerSerializer, 
-    PrinterSerializer, 
-    TabletSerializer, 
-    MonitorSerializer
+    ComputerSerializer,
+    PrinterSerializer,
+    TabletSerializer,
+    MonitorSerializer,
+    NetworkDeviceSerializer,
 )
 
 # =====================================================================
@@ -52,17 +61,18 @@ def hardware_asset_list(request):
     if request.method == 'GET':
         if not request.user.has_perm('hardware_specs.view_baseasset'):
             return Response(
-                {"error": "You do not have permission to view the hardware assets list."}, 
+                {"error": "You do not have permission to view the hardware assets list."},
                 status=status.HTTP_403_FORBIDDEN
             )
 
         # Base optimized queryset using exact model relations
         assets = BaseAsset.objects.select_related(
             'category',
-            'computerasset', 
-            'printerasset', 
-            'tabletasset', 
-            'monitorasset'
+            'computerasset',
+            'printerasset',
+            'tabletasset',
+            'monitorasset',
+            'networkdeviceasset',
         ).prefetch_related(
             'custody_history__employee__branch_structure__branch',
             'custody_history__employee__branch_structure__sector',
@@ -78,7 +88,7 @@ def hardware_asset_list(request):
         category_name = request.query_params.get('category') or request.query_params.get('name')
         asset_status = request.query_params.get('status')
         search_query = request.query_params.get('search')
-        
+
         # Organizational Query Parameters
         branch = request.query_params.get('branch')
         sector = request.query_params.get('sector')
@@ -95,14 +105,14 @@ def hardware_asset_list(request):
         elif category_name and category_name.strip():
             cat_val = category_name.strip()
             assets = assets.filter(
-                Q(category__name_en__icontains=cat_val) | 
+                Q(category__name_en__icontains=cat_val) |
                 Q(category__name_ar__icontains=cat_val)
             )
 
         # 3. Asset Status Filter
         if asset_status and asset_status.strip():
             normalized_status = asset_status.strip().lower().replace(' ', '_')
-            
+
             status_mappings = {
                 'in_stock': 'in_stock',
                 'assigned': 'assigned',
@@ -111,9 +121,9 @@ def hardware_asset_list(request):
                 'scrapped': 'scrapped',
                 'disposed': 'scrapped',
             }
-            
+
             target_status = status_mappings.get(normalized_status, normalized_status)
-            
+
             if target_status not in ['all', 'all_statuses', '']:
                 assets = assets.filter(status__iexact=target_status)
 
@@ -146,7 +156,7 @@ def hardware_asset_list(request):
         # 7. Comprehensive Global Search
         if search_query and search_query.strip():
             term = search_query.strip()
-            
+
             search_filter = (
                 Q(asset_code__icontains=term) |
                 Q(serial_number__icontains=term) |
@@ -154,6 +164,7 @@ def hardware_asset_list(request):
                 Q(model_or_pn__icontains=term) |
                 Q(computerasset__processor__icontains=term) |
                 Q(computerasset__pc_type__icontains=term) |
+                Q(networkdeviceasset__device_type__icontains=term) |
                 Q(custody_history__employee__name_en__icontains=term) |
                 Q(custody_history__employee__name_ar__icontains=term) |
                 Q(custody_history__employee__full_name__icontains=term)
@@ -182,13 +193,48 @@ def hardware_asset_list(request):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     elif request.method == 'POST':
-        serializer = BaseAssetFlatSerializer(data=request.data)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)  
+        if not request.user.has_perm('hardware_specs.add_baseasset'):
+            return Response(
+                {"error": "You do not have permission to add a hardware asset."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
-    
+        category_id = request.data.get("category_id") or request.data.get("category")
+        if not category_id:
+            return Response(
+                {"category_id": ["Category is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            category = AssetCategory.objects.get(id=int(category_id))
+        except (AssetCategory.DoesNotExist, TypeError, ValueError):
+            return Response(
+                {"category_id": ["Invalid category ID."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if category.category_type == 'network_asset':
+            payload = {
+                **request.data,
+                "category": category.id,
+                "device_type": request.data.get("device_type") or category.name_en,
+            }
+            serializer = NetworkDeviceSerializer(data=payload)
+            if serializer.is_valid():
+                net_asset = serializer.save(category=category)
+                return Response(
+                    BaseAssetFlatSerializer(net_asset).data,
+                    status=status.HTTP_201_CREATED,
+                )
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        serializer = BaseAssetFlatSerializer(data={**request.data, "category": category.id})
+        if serializer.is_valid():
+            asset = serializer.save(category=category)
+            return Response(BaseAssetFlatSerializer(asset).data, status=status.HTTP_201_CREATED)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+  
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def maintenance_assets_by_category(request):
@@ -703,10 +749,9 @@ def get_spare_parts_categories(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_base_asset_categories(request):
-    # 🔒 Authorization Check
     if not request.user.has_perm('hardware_specs.view_assetcategory'):
         return Response(
-            {"error": "You do not have permission to view base asset categories."}, 
+            {"error": "You do not have permission to view base asset categories."},
             status=status.HTTP_403_FORBIDDEN
         )
 
@@ -716,12 +761,33 @@ def get_base_asset_categories(request):
             "id": cat.id,
             "name_ar": cat.name_ar,
             "name_en": cat.name_en,
-            "category_type": cat.category_type
-        } for cat in categories
+            "category_type": cat.category_type,
+        }
+        for cat in categories
     ]
     return Response(data, status=status.HTTP_200_OK)
 
 
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def get_network_asset_categories(request):
+    if not request.user.has_perm('hardware_specs.view_assetcategory'):
+        return Response(
+            {"error": "You do not have permission to view network asset categories."},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    categories = AssetCategory.objects.filter(category_type='network_asset').order_by('id')
+    data = [
+        {
+            "id": cat.id,
+            "name_ar": cat.name_ar,
+            "name_en": cat.name_en,
+            "category_type": cat.category_type,
+        }
+        for cat in categories
+    ]
+    return Response(data, status=status.HTTP_200_OK)
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def get_accessory_categories(request):
@@ -766,7 +832,7 @@ def post_new_category(request):
         return Response({"error": "The field 'name_en' is required."}, status=status.HTTP_400_BAD_REQUEST)
 
     # Updated to support all dynamic tracking inventory choices
-    valid_types = ['computer', 'spare_part', 'accessory', 'base_asset']
+    valid_types = ['computer', 'spare_part', 'accessory', 'base_asset', 'network_asset']
     if category_type not in valid_types:
         return Response(
             {"error": f"Invalid category_type. Choose from: {valid_types}"}, 
