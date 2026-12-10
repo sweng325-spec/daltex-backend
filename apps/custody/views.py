@@ -2176,23 +2176,28 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
-
+from django.db.models import IntegerField, Max
+from django.db.models.functions import Cast
 from apps.organization.models import Branch, Sector, Department, BranchStructure
 from apps.custody.models import Employee, ConsumerCustody
 from apps.hardware_specs.models import ComputerAsset, BaseAsset, AssetCategory
 
 
 def get_next_asset_code():
-    """Fetches the last asset code numerically and increments it by 1."""
-    # Annotate the queryset to treat the string as an integer for correct sorting
-    last_asset = BaseAsset.objects.annotate(
-        asset_code_int=Cast('asset_code', output_field=IntegerField())
-    ).order_by('-asset_code_int').first()
-    
-    if last_asset and last_asset.asset_code and last_asset.asset_code.isdigit():
-        return str(int(last_asset.asset_code) + 1)
-    return "1"
+    """
+    Returns the next numeric asset code (max numeric asset_code + 1),
+    ignoring non-numeric codes such as 'temp-6189'.
+    """
+    max_code = (
+        BaseAsset.objects.filter(asset_code__regex=r"^\d+$")
+        .annotate(code_num=Cast("asset_code", output_field=IntegerField()))
+        .aggregate(max_num=Max("code_num"))
+        .get("max_num")
+    )
 
+    if max_code is not None:
+        return str(max_code + 1)
+    return "1"
 # def clean_val(row, idx):
 #     """Safely retrieves and cleans column values from a DataFrame row, removing float .0 suffixes."""
 #     if idx < len(row) and pd.notna(row[idx]):
